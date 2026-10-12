@@ -14,7 +14,11 @@ import os, sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")))
 from util.misc import get_world_size, is_dist_avail_and_initialized
 
-from .moge.utils.alignment import align_points_scale_xyz_shift, align_points_scale_z_shift
+from .moge.utils.alignment import (
+    align_points_scale,
+    align_points_scale_xyz_shift,
+    align_points_scale_z_shift,
+)
 from .line3d_alignment import fit_matched_lines3d_alignment
 
 class LINEACriterion(nn.Module):
@@ -191,6 +195,10 @@ class LINEACriterion(nn.Module):
         ), {'scale': scale, 'shift': shift}
 
     def _fit_line3d_alignment(self, src_pts, tgt_pts, weight):
+        if self.line3d_alignment == 'scale_only':
+            scale = align_points_scale(src_pts, tgt_pts, weight)
+            shift = torch.zeros((*scale.shape, 3), dtype=scale.dtype, device=scale.device)
+            return scale, shift
         if self.line3d_alignment == 'xyz_shift':
             return align_points_scale_xyz_shift(src_pts, tgt_pts, weight)
         if self.line3d_alignment == 'z_shift':
