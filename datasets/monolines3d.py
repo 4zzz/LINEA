@@ -119,17 +119,73 @@ class ZipAnnotationSource:
 
         return path
 
+
+class H5AnnotationSource:
+    """Read the packed JSON layout used by rgblines3d.annotations H5 files."""
+
+    def __init__(self, h5_path: Path):
+        self.h5_path = Path(h5_path)
+
+    def info(self):
+        return {"h5": str(self.h5_path.resolve(strict=True))}
+
+    def iter_annotations(self):
+        import h5py
+
+        with h5py.File(self.h5_path, "r") as file:
+            image_names = file["image_names"].asstr()[:]
+            offsets = file["offsets"][:]
+            json_bytes = file["json_bytes"]
+            if (image_names.ndim != 1 or offsets.shape != (len(image_names) + 1,)
+                    or json_bytes.ndim != 1):
+                raise ValueError(f"Invalid H5 annotation index: {self.h5_path}")
+
+            for index, image_name in enumerate(image_names):
+                image_path = Path(image_name)
+                if image_path.is_absolute() or ".." in image_path.parts or not image_path.parts:
+                    continue
+
+                # Match the logical paths yielded by directory and ZIP sources.
+                rel_annotation_path = Path(f"{image_name}.json")
+
+                def load_annotation(record_index=index):
+                    start, end = map(int, offsets[record_index:record_index + 2])
+                    if not 0 <= start <= end <= len(json_bytes):
+                        raise ValueError(f"Invalid H5 annotation offsets: {start}, {end}")
+                    return json.loads(json_bytes[start:end].tobytes())
+
+                yield rel_annotation_path, load_annotation, f"{self.h5_path}!{image_name}"
+
+
 def build_args(parser, required=None):
     required_arg = {}
     if required is not None:
         required_arg['required'] = required
 
     parser.add_argument('--mono3d_dataset_root', type=str, **required_arg)
+    validation_group = parser.add_mutually_exclusive_group()
+    validation_group.add_argument(
+        '--mono3d_validation_samples',
+        nargs='*',
+        default=None,
+        metavar='IMAGE_PATH',
+        help='Validation image paths relative to the dataset root; defaults to every fifth sample per scene.',
+    )
+    validation_group.add_argument(
+        '--mono3d_validation_samples_file',
+        type=str,
+        default=None,
+        metavar='JSON_PATH',
+        help='JSON list of validation image paths; the JSON file path may be absolute or relative to the dataset root.',
+    )
     parser.add_argument('--mono3d_single_scene_root', type=bool, default=False)
     parser.add_argument('--mono3d_preload_images', type=bool, default=False)
     parser.add_argument('--mono3d_scene_images_dir', type=str, default=DEFAULT_SCENE_IMAGES_DIR)
     parser.add_argument('--mono3d_scene_annotations_dir', type=str, default=DEFAULT_SCENE_ANNOTATIONS_DIR)
-    parser.add_argument('--mono3d_scene_annotations_file', type=str, default=DEFAULT_SCENE_ANNOTATIONS_FILE)
+    parser.add_argument(
+        '--mono3d_scene_annotations_file', type=str, default=DEFAULT_SCENE_ANNOTATIONS_FILE,
+        help='Scene annotation ZIP or H5 file; a missing ZIP also tries the same stem with .h5 or .hdf5.',
+    )
     parser.add_argument(
         '--mono3d_use_image_normalized_target_line_coords',
         action='store_true',
@@ -176,6 +232,13 @@ class Monolines3D(torch.utils.data.Dataset):
         scene_images_dir=DEFAULT_SCENE_IMAGES_DIR,
         scene_annotations_dir=DEFAULT_SCENE_ANNOTATIONS_DIR,
         scene_annotations_file=DEFAULT_SCENE_ANNOTATIONS_FILE,
+        validation_samples=None,
+        validation_samples_file=None,
+        lazy_annotations=False,
+        index_cache_dir=None,
+        index_workers=0,
+        lazy_max_open_files=8,
+        index_require_cache=False,
     ):
         self.split = split
         self.train2d = train2d
@@ -184,6 +247,7 @@ class Monolines3D(torch.utils.data.Dataset):
         self.do_not_normalize_images = do_not_normalize_images
         self.preload = preload
         self.transforms = transforms
+        self.lazy_annotations = lazy_annotations
         if invalid_line_filter not in {'none', 'lines', 'samples'}:
             raise ValueError(
                 "invalid_line_filter must be one of 'none', 'lines', or 'samples', "
@@ -203,6 +267,34 @@ class Monolines3D(torch.utils.data.Dataset):
         if not os.path.isdir(root_dir):
             raise FileNotFoundError(f"Dataset root '{root_dir}' is not a directory.")
 
+        root_dir = Path(root_dir)
+        if validation_samples is not None and validation_samples_file is not None:
+            raise ValueError('Specify only one of validation_samples and validation_samples_file.')
+        if validation_samples_file is not None and split in {'train', 'val'}:
+            samples_file = Path(validation_samples_file)
+            if not samples_file.is_absolute():
+                samples_file = root_dir / samples_file
+            with samples_file.open('r', encoding='utf-8') as file:
+                validation_samples = json.load(file)
+            if not isinstance(validation_samples, list) or not all(
+                isinstance(sample, str) for sample in validation_samples
+            ):
+                raise ValueError(
+                    f'Validation samples JSON file must contain a list of image path strings: {samples_file}'
+                )
+
+        self.validation_samples = None
+        if validation_samples is not None:
+            if isinstance(validation_samples, (str, os.PathLike)):
+                validation_samples = [validation_samples]
+            self.validation_samples = set()
+            for sample in validation_samples:
+                path = Path(sample)
+                if path.is_absolute() or '..' in path.parts or not path.parts:
+                    raise ValueError(f'Validation sample must be an image path relative to the dataset root: {sample!r}')
+                self.validation_samples.add(path)
+        missing_validation_samples = set(self.validation_samples or ())
+
         if single_scene_root:
             self.scenes = [Path(root_dir)]
         else:
@@ -214,6 +306,12 @@ class Monolines3D(torch.utils.data.Dataset):
 
         # Optional: set args.mono3d_strict = True if you want missing files to crash
         self.strict = strict
+
+        if self.lazy_annotations:
+            from .lazy_annotations import initialize_lazy_dataset
+            initialize_lazy_dataset(self, root_dir, index_cache_dir, index_workers,
+                                    lazy_max_open_files, index_require_cache, experiment_dir)
+            return
 
         sample_id_counter = 0
         for scene_root in self.scenes:
@@ -289,16 +387,22 @@ class Monolines3D(torch.utils.data.Dataset):
                     self._problem(msg)
                     continue
 
-                if split == 'train' and scene_image_counter % 5 == 0:
+                is_validation_sample = scene_image_counter % 5 == 0
+                if self.validation_samples is not None:
+                    sample_path = image_path.relative_to(root_dir)
+                    is_validation_sample = sample_path in self.validation_samples
+                    missing_validation_samples.discard(sample_path)
+
+                if split == 'train' and is_validation_sample:
                     continue
-                elif split == 'val' and scene_image_counter % 5 != 0:
+                elif split == 'val' and not is_validation_sample:
                     continue
 
                 try:
                     annotation = load_annotation()
                 except Exception as e:
                     scene_info["bad_annotations"].append(str(rel_annotation_path))
-                    self._problem(f"Could not load annotation JSON: {debug_annotation_path} ({e})")
+                    self._problem(f"Could not load annotation: {debug_annotation_path} ({e})")
                     continue
 
                 # This path should be directly loadable by cv2/PIL/etc.
@@ -306,12 +410,20 @@ class Monolines3D(torch.utils.data.Dataset):
                 loadable_image_path = image_path.resolve()
 
                 try:
-                    # Cache image dimensions for the resize/crop batch sampler.
+                    # Read only the header; target pixels must match the image
+                    # that will actually be decoded, even if file metadata is stale.
                     with Image.open(loadable_image_path) as image:
                         image_size = image.size
                 except Exception as e:
                     scene_info["missing_images"].append(str(rel_image_path))
                     self._problem(f"Could not read image size for {image_path} ({e})")
+                    continue
+
+                try:
+                    pixel_scale = self._annotation_to_image_scale(annotation, image_size)
+                except Exception as e:
+                    scene_info["bad_annotations"].append(str(rel_annotation_path))
+                    self._problem(f"Invalid annotation image dimensions: {debug_annotation_path} ({e})")
                     continue
 
                 entry = {
@@ -321,7 +433,7 @@ class Monolines3D(torch.utils.data.Dataset):
                 }
 
                 try:
-                    lines2d, lines3d, filtering, trimming = self.resolve_target_lines(annotation)
+                    lines2d, lines3d, filtering, trimming = self.resolve_target_lines(annotation, pixel_scale)
 
                     if filtering['skipped_lines']:
                         filtered_view = {
@@ -366,7 +478,7 @@ class Monolines3D(torch.utils.data.Dataset):
                     self._problem(msg)
 
                 try:
-                    entry['camera_K'] = self.resolve_target_camera(annotation)
+                    entry['camera_K'] = self.resolve_target_camera(annotation, pixel_scale)
                 except Exception as e:
                     msg = f"Could not resolve target camera for {image_path} ({e})"
                     scene_info["bad_annotations"].append(str(rel_annotation_path))
@@ -389,6 +501,10 @@ class Monolines3D(torch.utils.data.Dataset):
                 scene_info["used_images"].append(str(rel_image_path))
 
             self.used_data.append(scene_info)
+
+        if split in {'train', 'val'} and missing_validation_samples:
+            missing = ', '.join(sorted(path.as_posix() for path in missing_validation_samples))
+            raise ValueError(f'Validation samples were not found as image/annotation pairs under {root_dir}: {missing}')
 
         if self.normalize_3d_line_space:
             print('Computing normalization constants...')
@@ -436,17 +552,24 @@ class Monolines3D(torch.utils.data.Dataset):
         return mean, std
 
     def _get_annotation_source(self, scene_root: Path):
-        zip_path = scene_root / self.scene_annotations_file
+        annotation_path = scene_root / self.scene_annotations_file
         annotations_dir = scene_root / self.scene_annotations_dir
+        candidates = [annotation_path]
+        if annotation_path.suffix.lower() == '.zip':
+            candidates.extend(annotation_path.with_suffix(suffix) for suffix in ('.h5', '.hdf5'))
 
-        if zip_path.is_file():
-            return ZipAnnotationSource(zip_path, scene_annotations_dir=self.scene_annotations_dir)
+        for path in candidates:
+            if path.is_file():
+                if path.suffix.lower() in {'.h5', '.hdf5'}:
+                    return H5AnnotationSource(path)
+                return ZipAnnotationSource(path, scene_annotations_dir=self.scene_annotations_dir)
 
         if annotations_dir.is_dir():
             return DirectoryAnnotationSource(annotations_dir)
 
         raise FileNotFoundError(
-            f"Scene has neither '{self.scene_annotations_file}' nor '{self.scene_annotations_dir}' directory: {scene_root}"
+            f"Scene has none of {[path.name for path in candidates]} "
+            f"or '{self.scene_annotations_dir}' directory: {scene_root}"
         )
 
     def load_image(self, image_path):
@@ -551,18 +674,41 @@ class Monolines3D(torch.utils.data.Dataset):
             "endpoint_reprojection_distances": endpoint_errors.tolist(),
         }
 
+    @staticmethod
+    def _annotation_to_image_scale(annotation, image_size):
+        """Map annotation camera pixels to actual image pixels, with legacy fallbacks."""
+        annotation_size = []
+        for axis, actual_size in zip(('width', 'height'), image_size):
+            camera_key = f'img_cam_{axis}'
+            file_key = f'img_file_{axis}'
+            key = camera_key if camera_key in annotation else file_key
+            value = annotation.get(key, actual_size)
+            try:
+                dimension = float(value)
+            except (TypeError, ValueError) as e:
+                raise ValueError(f'{key} must be a finite positive dimension, got {value!r}') from e
+            if isinstance(value, bool) or not np.isfinite(dimension) or dimension <= 0:
+                raise ValueError(f'{key} must be a finite positive dimension, got {value!r}')
+            annotation_size.append(dimension)
+        return np.asarray(np.asarray(image_size) / annotation_size, dtype=np.float32)
+
     def resolve_target_camera(
             self,
             annotation,
+            pixel_scale=None,
         ):
         camera_K = np.array(annotation['camera']['K'], dtype=np.float32)
+        if pixel_scale is not None:
+            # Scale both full rows, including any skew/off-diagonal entries.
+            camera_K[:2] *= np.asarray(pixel_scale, dtype=np.float32)[:, None]
         return camera_K
 
     def resolve_target_lines(
         self,
         annotation,
+        pixel_scale=None,
     ) -> Tuple[npt.NDArray[any], npt.NDArray[any], npt.NDArray[any], dict, dict] | None:
-        camera_K = np.array(annotation['camera']['K'], dtype=np.float32)
+        camera_K = self.resolve_target_camera(annotation, pixel_scale)
 
         if 'from_limap_tracks' in annotation['lines']:
             lines = annotation['lines']['from_limap_tracks']
@@ -578,6 +724,8 @@ class Monolines3D(torch.utils.data.Dataset):
             for line_index, line in enumerate(lines):
                 line2d = np.asarray(line['line2d'], dtype=np.float32)
                 line3d = np.asarray(line['camera']['track3d_trimmed'], dtype=np.float32)
+                if pixel_scale is not None and line2d.shape == (2, 2):
+                    line2d = line2d * pixel_scale
 
                 if self.invalid_line_filter != 'none':
                     reasons = self._invalid_line_reasons(line2d, line3d)
@@ -659,11 +807,16 @@ class Monolines3D(torch.utils.data.Dataset):
         if crop_request is not None:
             idx = crop_request.index
         entry = self.entries[idx]
+        if self.lazy_annotations:
+            entry = self._load_lazy_entry(entry)
 
         if self.preload:
             img = entry['img']
         else:
             img = self.load_image(entry['image_path'])
+
+        if self.lazy_annotations and img.size != tuple(entry['image_size']):
+            raise RuntimeError(f"Indexed image dimensions changed: {entry['image_path']}. Rebuild the annotation index.")
 
         w, h = img.size
         target = {}
@@ -697,6 +850,30 @@ class Monolines3D(torch.utils.data.Dataset):
             img, target = self.transforms(img, target)
 
         return img, target
+
+    def _load_lazy_entry(self, reference):
+        """Use the same geometry/filtering resolver as eager loading, per sample."""
+        entry = reference.copy()
+        source = self._annotation_sources[entry['annotation_source']]
+        try:
+            annotation = self._annotation_reader.load(source, entry['annotation_record'])
+            pixel_scale = self._annotation_to_image_scale(annotation, entry['image_size'])
+        except Exception as error:
+            raise RuntimeError(f"Cannot read indexed annotation for {entry['image_path']}; "
+                               f"rebuild the annotation index if data changed: {error}") from error
+        try:
+            lines2d, lines3d, filtering, _ = self.resolve_target_lines(annotation, pixel_scale)
+        except Exception as error:
+            self._problem(f"Could not resolve line targets for {entry['image_path']} ({error})")
+        else:
+            if filtering['sample_skipped']:
+                raise RuntimeError(f"Indexed sample is no longer eligible: {entry['image_path']}. Rebuild the index.")
+            entry['target_lines2d'], entry['target_lines3d'] = lines2d, lines3d
+        try:
+            entry['camera_K'] = self.resolve_target_camera(annotation, pixel_scale)
+        except Exception as error:
+            self._problem(f"Could not resolve target camera for {entry['image_path']} ({error})")
+        return entry
 
     def find_scene_roots(self, dataset_root: str | Path) -> list[Path]:
         scene_roots = []
@@ -809,10 +986,17 @@ def build_mono3d_from_args(image_set, args, experiment_dir=None):
         "scene_annotations_dir": getattr(args, 'mono3d_scene_annotations_dir', DEFAULT_SCENE_ANNOTATIONS_DIR),
         "scene_annotations_file": getattr(args, 'mono3d_scene_annotations_file', DEFAULT_SCENE_ANNOTATIONS_FILE),
         "split": image_set,
+        "validation_samples": getattr(args, 'mono3d_validation_samples', None),
+        "validation_samples_file": getattr(args, 'mono3d_validation_samples_file', None),
         "train2d": args.mono3d_train2d,
         "use_image_normalized_target_line_coords": args.mono3d_use_image_normalized_target_line_coords,
         "normalize_3d_line_space": args.mono3d_normalize_3d_line_space,
         "preload": args.mono3d_preload_images,
+        "lazy_annotations": getattr(args, 'mono3d_lazy_annotations', False),
+        "index_cache_dir": getattr(args, 'mono3d_index_cache_dir', None),
+        "index_workers": getattr(args, 'mono3d_index_workers', 0),
+        "lazy_max_open_files": getattr(args, 'mono3d_lazy_max_open_files', 8),
+        "index_require_cache": getattr(args, 'mono3d_index_require_cache', False),
         "strict": args.mono3d_strict,
         "do_not_normalize_images": args.mono3d_do_not_normalize_images,
         "invalid_line_filter": getattr(args, 'mono3d_invalid_line_filter', 'none'),

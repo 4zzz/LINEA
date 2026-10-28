@@ -34,6 +34,7 @@ from util.slconfig import DictAction
 from util.create_model import create_eval_model_from_checkpoint
 from datasets.monolines3d import Monolines3D
 from datasets import build_dataset, BatchImageCollateFunction
+from datasets.loader import inference_dataset_settings
 from models.linea.matcher import build_matcher
 from models.linea.criterion import LINEACriterion
 
@@ -142,7 +143,7 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
 
     dataset = build_dataset(
         image_set=args.split, 
-        args=argparse.Namespace(**(vars(model_args) | args.dataset_args_overrides)), 
+        args=inference_dataset_settings(model_args, args.dataset_args_overrides),
         write_dataset_info=False
     )
 

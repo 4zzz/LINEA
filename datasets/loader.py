@@ -1,10 +1,25 @@
 """DataLoader construction shared by training and the batch inspector."""
 
+from argparse import Namespace
+from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, DistributedSampler
 
 from .collate import BatchImageCollateFunction
 from .batch_crop import ResizeCropBatchSampler, stack_crop_batch
+
+
+def inference_dataset_settings(model_args, overrides=None):
+    """Use a local lazy index when reusing a checkpoint from another machine."""
+    settings = vars(model_args).copy()
+    if getattr(model_args, 'mono3d_lazy_annotations', False):
+        settings.update(
+            mono3d_index_cache_dir=str(Path(__file__).resolve().parents[1] / '.cache' / 'annotation_indices'),
+            mono3d_index_require_cache=False,
+            mono3d_index_workers=0,
+        )
+    settings.update(overrides or {})
+    return Namespace(**settings)
 
 
 def dataloader_kwargs(args):

@@ -2,6 +2,7 @@ weight/
 data/
 evaluation/
 logs/
+.cache/
 scripts/
 official_weights/
 onnx_engines/

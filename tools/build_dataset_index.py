@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Prepare the shared lazy-annotation index without allocating a GPU."""
+import argparse
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from datasets import build_dataset
+from util.slconfig import SLConfig
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('-c', '--config', required=True)
+    parser.add_argument('--workers', type=int, default=None)
+    args = parser.parse_args()
+    settings = argparse.Namespace(**SLConfig.fromfile(args.config)._cfg_dict.to_dict())
+    settings.mono3d_lazy_annotations = True
+    settings.mono3d_index_require_cache = False
+    if args.workers is not None:
+        settings.mono3d_index_workers = args.workers
+    started = time.monotonic()
+    dataset = build_dataset('test', settings, write_dataset_info=False)
+    print(f'INDEX_READY: {dataset.annotation_index_path}; eligible samples={len(dataset):,}; '
+          f'elapsed={time.monotonic()-started:.1f}s', flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -10,6 +10,11 @@ batch_size_train = 1
 batch_size_val = 1
 
 mono3d_dataset_root = 'data/monolines3d'
+# Image paths relative to mono3d_dataset_root, e.g. ['scene_001/images/view.jpg'].
+# None keeps every fifth sample per scene for validation; [] uses all for training.
+mono3d_validation_samples = None
+# Alternatively, a JSON list of image paths; file path is absolute or dataset-root-relative.
+mono3d_validation_samples_file = None
 mono3d_train2d = True
 mono3d_use_image_normalized_target_line_coords = False
 mono3d_normalize_line_space = False
