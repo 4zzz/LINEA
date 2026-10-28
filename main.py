@@ -29,6 +29,7 @@ from util.git_utils import git_output, git_repository_root
 import util.misc as utils
 
 from datasets import build_dataset, LineEvaluator, BatchImageCollateFunction
+from datasets.loader import build_training_dataloader, dataloader_kwargs as _dataloader_kwargs
 from engine import get_amp_dtype, train_one_epoch, evaluate, test
 
 from tensorboardX import SummaryWriter
@@ -323,14 +324,6 @@ def create(args, classname):
     return build_func(args)
 
 
-def _dataloader_kwargs(args):
-    kwargs = {
-        'num_workers': args.num_workers,
-    }
-    if args.num_workers > 0 and args.prefetch_factor is not None:
-        kwargs['prefetch_factor'] = args.prefetch_factor
-    return kwargs
-
 def main(args):
     utils.init_distributed_mode(args)
     # load cfg file and update the args
@@ -431,34 +424,11 @@ def main(args):
     else:
         dataset_train = build_dataset(image_set='train', args=args)
         dataset_val = build_dataset(image_set='val', args=args)
-        if args.distributed:
-            sampler_train = DistributedSampler(dataset_train, shuffle=True)
-            sampler_val = DistributedSampler(dataset_val, shuffle=False)
-        else:
-            sampler_train = torch.utils.data.RandomSampler(dataset_train)
-            sampler_val = torch.utils.data.SequentialSampler(dataset_val)
-        
-        if hasattr(args.eval_spatial_size, '__len__'):
-            collate_fn_train = BatchImageCollateFunction(base_size=args.eval_spatial_size[0], base_size_repeat=3)
-            collate_fn_val = BatchImageCollateFunction(base_size=args.eval_spatial_size[0])
-        else:
-            collate_fn_train = BatchImageCollateFunction()
-            collate_fn_val = BatchImageCollateFunction()
-
-        data_loader_train = DataLoader(dataset_train, 
-                                        args.batch_size_train, 
-                                        sampler=sampler_train, 
-                                        drop_last=True,
-                                        collate_fn=collate_fn_train,
-                                        # pin_memory=dataset_train.pin_memory,
-                                        **dataloader_kwargs)
-        data_loader_val = DataLoader(dataset_val, 
-                                        args.batch_size_val, 
-                                        sampler=sampler_val, 
-                                        drop_last=False,
-                                        collate_fn=collate_fn_val,
-                                        # pin_memory=dataset_val.pin_memory,
-                                        **dataloader_kwargs)
+        data_loader_train = build_training_dataloader(dataset_train, args, 'train')
+        data_loader_val = build_training_dataloader(dataset_val, args, 'val')
+        sampler_train = data_loader_train.batch_sampler
+        if not hasattr(sampler_train, 'set_epoch'):
+            sampler_train = data_loader_train.sampler
 
     # setup lr_drop_list
     if isinstance(args.lr_drop_list , int):
@@ -524,7 +494,7 @@ def main(args):
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
         epoch_start_time = time.time()
-        if args.distributed:
+        if hasattr(sampler_train, 'set_epoch'):
             sampler_train.set_epoch(epoch)
         train_stats = train_one_epoch(
             model, criterion, data_loader_train, optimizer, device, epoch,

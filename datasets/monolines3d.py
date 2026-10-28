@@ -305,9 +305,19 @@ class Monolines3D(torch.utils.data.Dataset):
                 # resolve() is nice here because it also resolves images_dir symlink.
                 loadable_image_path = image_path.resolve()
 
+                try:
+                    # Cache image dimensions for the resize/crop batch sampler.
+                    with Image.open(loadable_image_path) as image:
+                        image_size = image.size
+                except Exception as e:
+                    scene_info["missing_images"].append(str(rel_image_path))
+                    self._problem(f"Could not read image size for {image_path} ({e})")
+                    continue
+
                 entry = {
                     "sample_id": sample_id_counter,
                     "image_path": str(loadable_image_path),
+                    "image_size": image_size,
                 }
 
                 try:
@@ -387,6 +397,7 @@ class Monolines3D(torch.utils.data.Dataset):
                 "mean": mean.tolist(),
                 "std": std.tolist(),
             }
+            self.line_space_normalization = scene_info['line_space_normalization']
             print('Normalizing lines...')
             for i in range(len(self.entries)):
                 if 'target_lines3d' in self.entries[i]:
@@ -642,6 +653,11 @@ class Monolines3D(torch.utils.data.Dataset):
         return len(self.entries)
 
     def __getitem__(self, idx):
+        from .batch_crop import CropSample, resize_crop_sample
+
+        crop_request = idx if isinstance(idx, CropSample) else None
+        if crop_request is not None:
+            idx = crop_request.index
         entry = self.entries[idx]
 
         if self.preload:
@@ -669,6 +685,12 @@ class Monolines3D(torch.utils.data.Dataset):
         target = {k: torch.from_numpy(v) for k, v in target.items()}
 
         target['image_path'] = entry['image_path']
+
+        if crop_request is not None:
+            img, target = resize_crop_sample(
+                img, target, crop_request, crop_request.max_upscale,
+                normalization=getattr(self, 'line_space_normalization', None),
+            )
 
         if self.transforms is not None:
             #img = Image.fromarray(img*255)
@@ -731,6 +753,9 @@ def make_coco_transforms(image_set, args=None):
     #test_size = args.eval_spatial_size
 
     if image_set == 'train':
+        if getattr(args, 'batch_collate_strategy', 'default') == 'resize_crop':
+            # The batch sampler supplies geometry before float tensor conversion.
+            return normalize
         if scales is None:
             return normalize
         else:
