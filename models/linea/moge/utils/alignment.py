@@ -247,7 +247,13 @@ def align_points_scale(points_src: torch.Tensor, points_tgt: torch.Tensor, weigh
     return scale
 
 
-def align_points_scale_z_shift(points_src: torch.Tensor, points_tgt: torch.Tensor, weight: Optional[torch.Tensor], trunc: Optional[Union[float, torch.Tensor]] = None):
+def align_points_scale_z_shift(
+    points_src: torch.Tensor,
+    points_tgt: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    trunc: Optional[Union[float, torch.Tensor]] = None,
+    min_scale: Optional[float] = None,
+):
     """
     Align `points_src` to `points_tgt` with respect to a shared xyz scale and z shift. 
     It is similar to `align_affine` but scale and shift are applied to different dimensions.
@@ -256,6 +262,7 @@ def align_points_scale_z_shift(points_src: torch.Tensor, points_tgt: torch.Tenso
     - `points_src: torch.Tensor` of shape (..., N, 3)
     - `points_tgt: torch.Tensor` of shape (..., N, 3)
     - `weights: torch.Tensor` of shape (..., N)
+    - `min_scale`: optional lower bound for a physically positive scale.
 
     ### Returns:
     - `scale: torch.Tensor` of shape (...).
@@ -282,6 +289,14 @@ def align_points_scale_z_shift(points_src: torch.Tensor, points_tgt: torch.Tenso
         # Solve optimal scale and shift for each anchor
         MAX_ELEMENTS = 2 ** 20
         scale, loss, index = split_batch_fwd(align, MAX_ELEMENTS // n, points_src_anchored.flatten(-2), points_tgt_anchored.flatten(-2), weight_anchored.flatten(-2), trunc)   # (anchors,)
+        if min_scale is not None:
+            if trunc is not None:
+                raise ValueError('min_scale with truncated alignment is not supported.')
+            constrained_scale = scale.clamp_min(min_scale)
+            loss = (
+                weight_anchored
+                * (constrained_scale[:, None, None] * points_src_anchored - points_tgt_anchored).abs()
+            ).sum(dim=(-2, -1))
 
         loss, index_anchor = scatter_min(size=batch_size, dim=0, index=anchor_where_batch, src=loss)    # (batch_size,)
 
@@ -295,13 +310,23 @@ def align_points_scale_z_shift(points_src: torch.Tensor, points_tgt: torch.Tenso
     tgt_2, src_2 = torch.gather(points_tgt.flatten(-2), dim=1, index=index_2[..., None]).squeeze(-1), torch.gather(points_src.flatten(-2), dim=1, index=index_2[..., None]).squeeze(-1)
 
     scale = (tgt_2 - tgt_1) / torch.where(src_2 != src_1, src_2 - src_1, 1.0)
+    if min_scale is not None:
+        scale = scale.clamp_min(min_scale)
     shift = torch.gather(points_tgt_00z, dim=1, index=(index_1 // 3)[..., None, None].expand(-1, -1, 3)).squeeze(-2) - scale[..., None] * torch.gather(points_src_00z, dim=1, index=(index_1 // 3)[..., None, None].expand(-1, -1, 3)).squeeze(-2)
     scale, shift = scale.reshape(batch_shape), shift.reshape(*batch_shape, 3)
 
     return scale, shift
 
 
-def align_points_scale_xyz_shift(points_src: torch.Tensor, points_tgt: torch.Tensor, weight: Optional[torch.Tensor], trunc: Optional[Union[float, torch.Tensor]] = None, max_iters: int = 30, eps: float = 1e-6):
+def align_points_scale_xyz_shift(
+    points_src: torch.Tensor,
+    points_tgt: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    trunc: Optional[Union[float, torch.Tensor]] = None,
+    max_iters: int = 30,
+    eps: float = 1e-6,
+    min_scale: Optional[float] = None,
+):
     """
     Align `points_src` to `points_tgt` with respect to a shared xyz scale and z shift. 
     It is similar to `align_affine` but scale and shift are applied to different dimensions.
@@ -310,6 +335,7 @@ def align_points_scale_xyz_shift(points_src: torch.Tensor, points_tgt: torch.Ten
     - `points_src: torch.Tensor` of shape (..., N, 3)
     - `points_tgt: torch.Tensor` of shape (..., N, 3)
     - `weights: torch.Tensor` of shape (..., N)
+    - `min_scale`: optional lower bound for a physically positive scale.
 
     ### Returns:
     - `scale: torch.Tensor` of shape (...).
@@ -336,6 +362,14 @@ def align_points_scale_xyz_shift(points_src: torch.Tensor, points_tgt: torch.Ten
         # Solve optimal scale and shift for each anchor
         MAX_ELEMENTS = 2 ** 20
         scale, loss, index = split_batch_fwd(align, MAX_ELEMENTS // 2, points_src_anchored.flatten(-2), points_tgt_anchored.flatten(-2), weight_anchored.flatten(-2), trunc)   # (anchors,)
+        if min_scale is not None:
+            if trunc is not None:
+                raise ValueError('min_scale with truncated alignment is not supported.')
+            constrained_scale = scale.clamp_min(min_scale)
+            loss = (
+                weight_anchored
+                * (constrained_scale[:, None, None] * points_src_anchored - points_tgt_anchored).abs()
+            ).sum(dim=(-2, -1))
 
         # Get optimal scale and shift for each batch element
         loss, index_anchor = scatter_min(size=batch_size, dim=0, index=anchor_where_batch, src=loss)    # (batch_size,)
@@ -347,6 +381,8 @@ def align_points_scale_xyz_shift(points_src: torch.Tensor, points_tgt: torch.Ten
     src_2, tgt_2 = torch.gather(points_src.flatten(-2), dim=1, index=index_2[..., None]).squeeze(-1), torch.gather(points_tgt.flatten(-2), dim=1, index=index_2[..., None]).squeeze(-1)
 
     scale = (tgt_2 - tgt_1) / torch.where(src_2 != src_1, src_2 - src_1, 1.0)
+    if min_scale is not None:
+        scale = scale.clamp_min(min_scale)
     shift = torch.gather(points_tgt, dim=1, index=(index_1 // 3)[..., None, None].expand(-1, -1, 3)).squeeze(-2) - scale[..., None] * torch.gather(points_src, dim=1, index=(index_1 // 3)[..., None, None].expand(-1, -1, 3)).squeeze(-2)
 
     scale, shift = scale.reshape(batch_shape), shift.reshape(*batch_shape, 3)

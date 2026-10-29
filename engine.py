@@ -31,31 +31,69 @@ def _move_targets_to_device(targets, device):
     return [{k: v.to(device) for k, v in t.items() if torch.is_tensor(v)} for t in targets]
 
 
-def _get_line3d_loss_weight(args, criterion, global_step):
-    schedule = getattr(args, 'line3d_loss_weight_schedule', None)
+def _get_scheduled_loss_weight(
+    args,
+    criterion,
+    global_step,
+    *,
+    loss_name,
+    config_prefix,
+):
+    schedule = getattr(args, f'{config_prefix}_schedule', None)
     if schedule is None:
         return None
 
-    if 'loss_line3d' not in criterion.weight_dict:
+    if loss_name not in criterion.weight_dict:
         return None
 
-    base_weight = getattr(criterion, '_base_line3d_loss_weight', None)
-    if base_weight is None:
-        base_weight = criterion.weight_dict['loss_line3d']
-        criterion._base_line3d_loss_weight = base_weight
+    base_weights = getattr(criterion, '_base_scheduled_loss_weights', None)
+    if base_weights is None:
+        base_weights = {}
+        criterion._base_scheduled_loss_weights = base_weights
+    base_weight = base_weights.setdefault(loss_name, criterion.weight_dict[loss_name])
 
-    start = getattr(args, 'line3d_loss_weight_start', 0.0)
-    end = getattr(args, 'line3d_loss_weight_end', base_weight)
+    start = getattr(args, f'{config_prefix}_start', 0.0)
+    end = getattr(args, f'{config_prefix}_end', base_weight)
 
     if schedule == 'constant':
         return end
 
     if schedule == 'linear_warmup':
-        warmup_steps = max(1, int(getattr(args, 'line3d_loss_weight_warmup_steps', 1)))
-        alpha = min(max(global_step / warmup_steps, 0.0), 1.0)
+        warmup_steps = max(1, int(getattr(args, f'{config_prefix}_warmup_steps', 1)))
+        start_step = int(getattr(args, f'{config_prefix}_start_step', 0))
+        alpha = min(max((global_step - start_step) / warmup_steps, 0.0), 1.0)
         return start + alpha * (end - start)
 
-    raise ValueError(f"Unknown line3d_loss_weight_schedule '{schedule}'.")
+    raise ValueError(f"Unknown {config_prefix}_schedule '{schedule}'.")
+
+
+def _get_line3d_loss_weight(args, criterion, global_step):
+    return _get_scheduled_loss_weight(
+        args,
+        criterion,
+        global_step,
+        loss_name='loss_line3d',
+        config_prefix='line3d_loss_weight',
+    )
+
+
+def _get_projection_loss_weights(args, criterion, global_step):
+    return {
+        loss_name: weight
+        for loss_name in (
+            'loss_line3d_projection',
+            'loss_line3d_projection_consistency',
+        )
+        if (
+            weight := _get_scheduled_loss_weight(
+                args,
+                criterion,
+                global_step,
+                loss_name=loss_name,
+                config_prefix='line3d_projection_loss_weight',
+            )
+        ) is not None
+    }
 
 
 def _update_loss_weight_meters(metric_logger, criterion):
@@ -122,6 +160,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         line3d_loss_weight = _get_line3d_loss_weight(args, criterion, global_step)
         if line3d_loss_weight is not None:
             criterion.weight_dict['loss_line3d'] = line3d_loss_weight
+        criterion.weight_dict.update(
+            _get_projection_loss_weights(args, criterion, global_step)
+        )
         _update_loss_weight_meters(metric_logger, criterion)
 
 

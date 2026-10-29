@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -34,10 +36,18 @@ class LINEACriterion(nn.Module):
         weight_dict,
         focal_alpha,
         losses,
+        line3d_pred_strategy='direct',
         line3d_alignment='xyz_shift',
         line3d_loss_type='l1',
         line3d_smooth_l1_beta=1.0,
         line3d_z_loss_type='l1',
+        line3d_projection_smooth_l1_beta=0.01,
+        line3d_alignment_min_scale=None,
+        line3d_local_num_neighbors=8,
+        line3d_local_radii=(0.05, 0.1, 0.2),
+        line3d_local_distance_ratio=1.0,
+        line3d_local_smooth_l1_beta=0.1,
+        line3d_local_terms=None,
     ):
         """ Create the criterion.
         Parameters:
@@ -53,10 +63,50 @@ class LINEACriterion(nn.Module):
         self.weight_dict = weight_dict
         self.losses = losses
         self.focal_alpha = focal_alpha
+        self.line3d_pred_strategy = line3d_pred_strategy
         self.line3d_alignment = line3d_alignment
         self.line3d_loss_type = line3d_loss_type
         self.line3d_smooth_l1_beta = line3d_smooth_l1_beta
         self.line3d_z_loss_type = line3d_z_loss_type
+        self.line3d_projection_smooth_l1_beta = line3d_projection_smooth_l1_beta
+        self.line3d_alignment_min_scale = line3d_alignment_min_scale
+        if (isinstance(line3d_local_num_neighbors, bool)
+                or not isinstance(line3d_local_num_neighbors, int)
+                or line3d_local_num_neighbors < 1):
+            raise ValueError('line3d_local_num_neighbors must be a positive integer')
+        self.line3d_local_num_neighbors = line3d_local_num_neighbors
+        self.line3d_local_radii = tuple(float(radius) for radius in line3d_local_radii)
+        if (not self.line3d_local_radii
+                or any(not math.isfinite(radius) or radius <= 0 for radius in self.line3d_local_radii)):
+            raise ValueError('line3d_local_radii must contain positive finite radii')
+        if not math.isfinite(line3d_local_distance_ratio) or line3d_local_distance_ratio <= 0:
+            raise ValueError('line3d_local_distance_ratio must be positive and finite')
+        self.line3d_local_distance_ratio = line3d_local_distance_ratio
+        if not math.isfinite(line3d_local_smooth_l1_beta) or line3d_local_smooth_l1_beta < 0:
+            raise ValueError('line3d_local_smooth_l1_beta must be nonnegative and finite')
+        self.line3d_local_smooth_l1_beta = line3d_local_smooth_l1_beta
+        if line3d_local_terms is not None and not isinstance(line3d_local_terms, dict):
+            raise ValueError('line3d_local_terms must map term names to radii')
+        self.line3d_local_terms = {}
+        for name, radius in (line3d_local_terms or {}).items():
+            if (not isinstance(name, str) or not name.isidentifier() or name.startswith('_')
+                    or name in {'raw', 'interm', 'pre'}
+                    or name.endswith(('_raw', '_interm', '_pre'))
+                    or name.rsplit('_', 1)[-1].isdigit()):
+                raise ValueError(f'Invalid local-loss term name: {name!r}')
+            radius = float(radius)
+            if not math.isfinite(radius) or radius <= 0:
+                raise ValueError(f'Local-loss radius for {name!r} must be positive and finite')
+            self.line3d_local_terms[name] = radius
+        local_names = {'loss_line3d_local'} | {
+            f'loss_line3d_local_{name}' for name in self.line3d_local_terms
+        }
+        for name, weight in self.weight_dict.items():
+            if name.startswith('loss_line3d_local'):
+                if name not in local_names:
+                    raise ValueError(f'{name} needs a matching entry in line3d_local_terms')
+                if not math.isfinite(weight) or weight < 0:
+                    raise ValueError(f'{name} weight must be nonnegative and finite')
         self.unscaled_loss_dict = {}
 
     def _reset_unscaled_losses(self):
@@ -113,14 +163,37 @@ class LINEACriterion(nn.Module):
         return losses
 
     def loss_lines3d(self, outputs, targets, indices, num_boxes, return_alignments=False):
-        """Compute the losses related to the bounding boxes, the L1 regression loss and the GIoU loss
-           targets dicts must contain the key "boxes" containing a tensor of dim [nb_target_boxes, 4]
-           The target boxes are expected in format (center_x, center_y, w, h), normalized by the image size.
-        """
+        """Align matched 3D lines once and compute endpoint and optional geometry losses."""
         assert 'pred_lines3d' in outputs
 
         losses_per_image = []
+        projection_losses_per_image = []
+        projection_consistency_losses_per_image = []
         alignments = []
+        local_groups = {'loss_line3d_local': self.line3d_local_radii}
+        local_groups.update({f'loss_line3d_local_{name}': (radius,)
+                             for name, radius in self.line3d_local_terms.items()})
+        local_groups = {name: radii for name, radii in local_groups.items()
+                        if name in self.weight_dict and not return_alignments}
+        active_local_groups = {name: radii for name, radii in local_groups.items()
+                               if self.weight_dict[name] != 0}
+        local_losses_per_image = {name: [] for name in local_groups}
+        compute_local_loss = bool(active_local_groups)
+        active_radii = tuple(dict.fromkeys(radius for radii in active_local_groups.values() for radius in radii))
+        local_radius_indices = {
+            name: [active_radii.index(radius) for radius in radii]
+            for name, radii in active_local_groups.items()
+        }
+        compute_gt_projection_loss = (
+            self.line3d_pred_strategy == 'direct'
+            and 'loss_line3d_projection' in self.weight_dict
+            and not return_alignments
+        )
+        compute_projection_consistency_loss = (
+            self.line3d_pred_strategy == 'direct'
+            and 'loss_line3d_projection_consistency' in self.weight_dict
+            and not return_alignments
+        )
 
         for batch_i, ((src_idx, tgt_idx), target) in enumerate(zip(indices, targets)):
             if len(src_idx) == 0:
@@ -136,6 +209,77 @@ class LINEACriterion(nn.Module):
 
             losses, alignment = self._aligned_lines3d_loss(src_pts, tgt_pts)
             losses_per_image.append(losses.sum())
+            if compute_gt_projection_loss or compute_projection_consistency_loss or compute_local_loss:
+                target_pts_ordered = torch.where(
+                    alignment['final_use_swapped'][:, None, None],
+                    tgt_pts[:, [1, 0], :],
+                    tgt_pts,
+                )
+            if compute_gt_projection_loss or compute_projection_consistency_loss:
+                required_keys = {'camera_K', 'size'}
+                if compute_gt_projection_loss:
+                    required_keys.add('lines')
+                missing_keys = required_keys - target.keys()
+                if missing_keys:
+                    missing = ', '.join(sorted(missing_keys))
+                    raise ValueError(
+                        f'Direct XYZ projection loss requires target keys: {missing}.'
+                    )
+            if compute_gt_projection_loss or compute_local_loss:
+                if 'lines' not in target:
+                    raise ValueError('loss_line3d_local requires normalized 2D target lines')
+                target_lines2d = target['lines'][tgt_idx].view(-1, 2, 2)
+                target_lines2d_ordered = torch.where(
+                    alignment['final_use_swapped'][:, None, None],
+                    target_lines2d[:, [1, 0], :],
+                    target_lines2d,
+                )
+
+            if compute_local_loss:
+                radius_losses, radius_valid = self._line3d_local_loss(
+                    alignment['fitted_matched_lines3d'],
+                    target_pts_ordered,
+                    target_lines2d_ordered,
+                    tgt_idx,
+                    radii=active_radii,
+                    return_per_radius=True,
+                )
+                for name, slots in local_radius_indices.items():
+                    # The legacy aggregate averages only supported radii per
+                    # endpoint. A named term selects exactly one radius.
+                    endpoint_loss = radius_losses[slots].sum(0) / radius_valid[slots].sum(0).clamp_min(1)
+                    local_losses_per_image[name].append(endpoint_loss.mean(-1).sum())
+
+            if compute_gt_projection_loss:
+                projection_losses_per_image.append(
+                    self._line3d_projection_loss(
+                        alignment['fitted_matched_lines3d'],
+                        target_pts_ordered,
+                        target_lines2d_ordered,
+                        target['camera_K'],
+                        target['size'],
+                    ).sum()
+                )
+
+            if compute_projection_consistency_loss:
+                predicted_lines2d = outputs['pred_lines'][batch_i, src_idx].view(-1, 2, 2).detach()
+                consistency_direct = self._line3d_projection_loss(
+                    alignment['fitted_matched_lines3d'],
+                    target_pts_ordered,
+                    predicted_lines2d,
+                    target['camera_K'],
+                    target['size'],
+                )
+                consistency_swapped = self._line3d_projection_loss(
+                    alignment['fitted_matched_lines3d'],
+                    target_pts_ordered,
+                    predicted_lines2d[:, [1, 0], :],
+                    target['camera_K'],
+                    target['size'],
+                )
+                projection_consistency_losses_per_image.append(
+                    torch.minimum(consistency_direct, consistency_swapped).sum()
+                )
             if return_alignments:
                 alignments.append(alignment)
 
@@ -143,10 +287,105 @@ class LINEACriterion(nn.Module):
             return alignments
 
         if len(losses_per_image) == 0:
-            return {'loss_line3d': outputs['pred_lines3d'].sum() * 0.0}
+            zero = outputs['pred_lines3d'].sum() * 0.0
+            result = {'loss_line3d': zero}
+            result.update({name: zero for name in local_groups})
+            if compute_gt_projection_loss:
+                result['loss_line3d_projection'] = zero
+            if compute_projection_consistency_loss:
+                result['loss_line3d_projection_consistency'] = zero
+            return result
 
-        loss_line3d = torch.stack(losses_per_image).sum() / num_boxes
-        return {'loss_line3d': loss_line3d}
+        result = {'loss_line3d': torch.stack(losses_per_image).sum() / num_boxes}
+        for name, values in local_losses_per_image.items():
+            result[name] = (torch.stack(values).sum() / num_boxes
+                            if values else outputs['pred_lines3d'].sum() * 0.0)
+        if compute_gt_projection_loss:
+            result['loss_line3d_projection'] = (
+                torch.stack(projection_losses_per_image).sum() / num_boxes
+            )
+        if compute_projection_consistency_loss:
+            result['loss_line3d_projection_consistency'] = (
+                torch.stack(projection_consistency_losses_per_image).sum() / num_boxes
+            )
+        return result
+
+    def _line3d_local_loss(self, aligned_pts, target_pts, target_lines2d, line_ids,
+                           *, radii=None, return_per_radius=False):
+        """Compare cross-line endpoint vectors using the existing image-level alignment.
+
+        Select nearest GT endpoints within each normalized-image radius and within
+        distance_ratio times the longer segment's GT length in 3D. Normalize vector
+        errors by that length. Repeated targets in denoising groups are the same
+        line, so they cannot become each other's neighbors. By default return one
+        loss per line; per-radius mode returns [radius, line, endpoint] losses and
+        support masks so multiple configured terms share the same distance search.
+        """
+        num_lines = len(aligned_pts)
+        radius_values = self.line3d_local_radii if radii is None else tuple(radii)
+        if num_lines < 2:
+            zero = aligned_pts.sum(dim=(1, 2)) * 0.0
+            if return_per_radius:
+                zero = zero[None, :, None].expand(len(radius_values), -1, 2)
+                return zero, torch.zeros_like(zero, dtype=torch.bool)
+            return zero
+        prediction = aligned_pts.float().reshape(-1, 3)
+        with torch.no_grad():
+            target = target_pts.detach().float().reshape(-1, 3)
+            uv = target_lines2d.detach().float().reshape(-1, 2)
+            lengths = (target_pts.detach().float()[:, 1] - target_pts.detach().float()[:, 0]).norm(dim=-1)
+            lengths = lengths.repeat_interleave(2)
+            owners = line_ids.to(device=prediction.device).repeat_interleave(2)
+            valid_points = torch.isfinite(target).all(-1) & torch.isfinite(uv).all(-1) & (lengths > 0)
+            valid_points &= torch.isfinite(lengths)
+            # Invalid annotations cannot leak NaNs through masked vector arithmetic.
+            target = torch.where(valid_points[:, None], target, 0.0)
+            uv = torch.where(valid_points[:, None], uv, 0.0)
+            lengths = torch.where(valid_points, lengths, 1.0)
+
+        endpoint_losses = []
+        endpoint_support = []
+        count = len(target)
+        neighbors = min(self.line3d_local_num_neighbors, count)
+        radii = prediction.new_tensor(radius_values).view(-1, 1, 1)
+        # Keep distance-search storage linear in endpoint count, not a full NxN matrix.
+        for start in range(0, count, 128):
+            end = min(start + 128, count)
+            with torch.no_grad(), torch.autocast(device_type=prediction.device.type, enabled=False):
+                distance = torch.cdist(target[start:end], target, compute_mode='donot_use_mm_for_euclid_dist')
+                distance2d = torch.cdist(uv[start:end], uv, compute_mode='donot_use_mm_for_euclid_dist')
+                pair_scale = torch.maximum(lengths[start:end, None], lengths[None, :])
+                allowed = (owners[start:end, None] != owners[None, :])
+                allowed &= valid_points[start:end, None] & valid_points[None, :]
+                allowed &= distance <= self.line3d_local_distance_ratio * pair_scale
+                # Batch the radius levels together to avoid repeating GPU launches.
+                ranked = distance[None].expand(len(radii), -1, -1).masked_fill(
+                    ~(allowed[None] & (distance2d[None] <= radii)), float('inf')
+                )
+                nearest_distance, nearest = ranked.topk(neighbors, largest=False, dim=-1)
+                valid_neighbors = torch.isfinite(nearest_distance)
+                normalization = pair_scale[None].expand(len(radii), -1, -1).gather(-1, nearest)
+                normalization = normalization.clamp_min(torch.finfo(torch.float32).tiny)
+            pred_vectors = prediction[None, start:end, None] - prediction[nearest]
+            target_vectors = target[None, start:end, None] - target[nearest]
+            errors = F.smooth_l1_loss(
+                pred_vectors / normalization[..., None],
+                target_vectors / normalization[..., None],
+                beta=self.line3d_local_smooth_l1_beta,
+                reduction='none',
+            ).mean(-1)
+            errors = torch.where(valid_neighbors, errors, 0.0)
+            scale_losses = errors.sum(-1) / valid_neighbors.sum(-1).clamp_min(1)
+            support = valid_neighbors.any(-1)
+            if return_per_radius:
+                endpoint_losses.append(scale_losses)
+                endpoint_support.append(support)
+            else:
+                endpoint_losses.append(scale_losses.sum(0) / support.sum(0).clamp_min(1))
+        if return_per_radius:
+            return (torch.cat(endpoint_losses, dim=1).view(len(radii), num_lines, 2),
+                    torch.cat(endpoint_support, dim=1).view(len(radii), num_lines, 2))
+        return torch.cat(endpoint_losses).view(num_lines, 2).mean(-1)
 
     def loss_lines3d_z(self, outputs, targets, indices, num_boxes):
         assert 'pred_lines3d' in outputs
@@ -177,7 +416,7 @@ class LINEACriterion(nn.Module):
     def _aligned_lines3d_loss(self, src_pts, tgt_pts):
         # src_pts, tgt_pts: [M, 2, 3]
         tgt_pts_swapped = tgt_pts[:, [1, 0], :]
-        scale, shift, _ = fit_matched_lines3d_alignment(
+        scale, shift, initial_use_swapped = fit_matched_lines3d_alignment(
             src_pts,
             tgt_pts,
             self._fit_line3d_alignment,
@@ -189,20 +428,80 @@ class LINEACriterion(nn.Module):
         loss_direct = self._line3d_regression_loss(src_aligned, tgt_pts)
         loss_swapped = self._line3d_regression_loss(src_aligned, tgt_pts_swapped)
 
-        return torch.minimum(
-            loss_direct.sum(dim=(1, 2)),
-            loss_swapped.sum(dim=(1, 2)),
-        ), {'scale': scale, 'shift': shift}
+        loss_direct = loss_direct.sum(dim=(1, 2))
+        loss_swapped = loss_swapped.sum(dim=(1, 2))
+        final_use_swapped = loss_swapped < loss_direct
+        aligned_error = torch.minimum(loss_direct, loss_swapped)
+
+        return aligned_error, {
+            'scale': scale,
+            'shift': shift,
+            'initial_use_swapped': initial_use_swapped,
+            'final_use_swapped': final_use_swapped,
+            'fitted_matched_lines3d': src_aligned,
+            'aligned_error': aligned_error,
+        }
+
+    def _line3d_projection_loss(
+        self,
+        aligned_pts,
+        target_pts,
+        target_lines2d,
+        camera_k,
+        image_size,
+    ):
+        """Measure endpoint-to-camera-ray error without dividing by predicted depth."""
+        dtype = torch.float32
+        aligned_pts = aligned_pts.to(dtype=dtype)
+        target_pts = target_pts.to(device=aligned_pts.device, dtype=dtype)
+        target_lines2d = target_lines2d.to(device=aligned_pts.device, dtype=dtype)
+        camera_k = camera_k.to(device=aligned_pts.device, dtype=dtype)
+        image_size = image_size.to(device=aligned_pts.device, dtype=dtype)
+
+        height, width = image_size.unbind()
+        pixel_scale = torch.stack([width, height])
+        target_uv = target_lines2d * pixel_scale
+        target_uv_h = torch.cat(
+            [target_uv, torch.ones_like(target_uv[..., :1])], dim=-1
+        )
+        rays = torch.linalg.solve(camera_k, target_uv_h.flatten(0, 1).T).T
+        rays = rays.reshape_as(target_uv_h)
+        rays_xy = rays[..., :2] / rays[..., 2:].clamp_min(1e-6)
+
+        ray_residual = (
+            aligned_pts[..., :2] - rays_xy * aligned_pts[..., 2:3]
+        )
+        # In normalized image coordinates this is the first-order reprojection
+        # error around the target depth, but remains finite at predicted Z=0.
+        target_depth = target_pts[..., 2:3].abs().detach().clamp_min(1e-3)
+        focal_over_size = torch.stack([
+            camera_k[0, 0] / width,
+            camera_k[1, 1] / height,
+        ])
+        normalized_residual = ray_residual / target_depth * focal_over_size
+        return F.smooth_l1_loss(
+            normalized_residual,
+            torch.zeros_like(normalized_residual),
+            reduction='none',
+            beta=self.line3d_projection_smooth_l1_beta,
+        ).sum(dim=(1, 2))
 
     def _fit_line3d_alignment(self, src_pts, tgt_pts, weight):
+        min_scale = self.line3d_alignment_min_scale
         if self.line3d_alignment == 'scale_only':
             scale = align_points_scale(src_pts, tgt_pts, weight)
+            if min_scale is not None:
+                scale = scale.clamp_min(min_scale)
             shift = torch.zeros((*scale.shape, 3), dtype=scale.dtype, device=scale.device)
             return scale, shift
         if self.line3d_alignment == 'xyz_shift':
-            return align_points_scale_xyz_shift(src_pts, tgt_pts, weight)
+            return align_points_scale_xyz_shift(
+                src_pts, tgt_pts, weight, min_scale=min_scale
+            )
         if self.line3d_alignment == 'z_shift':
-            return align_points_scale_z_shift(src_pts, tgt_pts, weight)
+            return align_points_scale_z_shift(
+                src_pts, tgt_pts, weight, min_scale=min_scale
+            )
         raise ValueError(f"Unknown line3d_alignment value '{self.line3d_alignment}'.")
 
     def _line3d_regression_loss(self, src_aligned, tgt_pts_flat):
@@ -386,8 +685,8 @@ class LINEACriterion(nn.Module):
         return single_pad,num_dn_groups
 
 class DFINESetCriterion(LINEACriterion):
-    def __init__(self, num_classes, matcher, weight_dict, focal_alpha, reg_max, losses):
-        super().__init__(num_classes, matcher, weight_dict, focal_alpha, losses)
+    def __init__(self, num_classes, matcher, weight_dict, focal_alpha, reg_max, losses, **kwargs):
+        super().__init__(num_classes, matcher, weight_dict, focal_alpha, losses, **kwargs)
         self.reg_max = reg_max
 
     def loss_local(self, outputs, targets, indices, num_boxes, T=5):
@@ -648,6 +947,13 @@ def build_criterion(args):
     num_classes = args.num_classes
     
     matcher = build_matcher(args)
+    local_loss_kwargs = {
+        'line3d_local_num_neighbors': getattr(args, 'line3d_local_num_neighbors', 8),
+        'line3d_local_radii': getattr(args, 'line3d_local_radii', (0.05, 0.1, 0.2)),
+        'line3d_local_distance_ratio': getattr(args, 'line3d_local_distance_ratio', 1.0),
+        'line3d_local_smooth_l1_beta': getattr(args, 'line3d_local_smooth_l1_beta', 0.1),
+        'line3d_local_terms': getattr(args, 'line3d_local_terms', None),
+    }
 
     if args.criterion_type == 'default':
         criterion = LINEACriterion(
@@ -656,14 +962,23 @@ def build_criterion(args):
             weight_dict=args.weight_dict,
             focal_alpha=args.focal_alpha, 
             losses=args.losses, 
+            line3d_pred_strategy=getattr(args, 'line3d_pred_strategy', 'direct'),
             line3d_alignment=getattr(args, 'line3d_alignment', 'xyz_shift'),
             line3d_loss_type=getattr(args, 'line3d_loss_type', 'l1'),
             line3d_smooth_l1_beta=getattr(args, 'line3d_smooth_l1_beta', 1.0),
             line3d_z_loss_type=getattr(args, 'line3d_z_loss_type', 'l1'),
+            line3d_projection_smooth_l1_beta=getattr(
+                args, 'line3d_projection_smooth_l1_beta', 0.01
+            ),
+            line3d_alignment_min_scale=getattr(
+                args, 'line3d_alignment_min_scale', None
+            ),
+            **local_loss_kwargs,
         )
     elif args.criterion_type == 'dfine':
         criterion = DFINESetCriterion(num_classes, matcher=matcher, weight_dict=args.weight_dict,
-                             focal_alpha=args.focal_alpha, reg_max=args.reg_max, losses=args.losses)
+                             focal_alpha=args.focal_alpha, reg_max=args.reg_max, losses=args.losses,
+                             **local_loss_kwargs)
     else:
         raise Exception(f"Criterion type: {args.criterion_type}.We only support two classes: 'default' and 'dfine'. ")
 
