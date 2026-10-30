@@ -2,6 +2,7 @@
 
 
 from pathlib import Path
+from .slconfig import DictAction
 
 
 def option_aliases(*option_strings):
@@ -24,6 +25,11 @@ def add_argument(parser_or_group, *option_strings, **kwargs):
 def add_model_args(parser): 
     add_argument(parser, '--device', type=str, default='cuda')
     add_argument(parser, "--checkpoint", required=True, type=Path)
+    add_argument(
+        parser, '--model-arg', dest='model_args_overrides', nargs='+',
+        action=DictAction, default={}, metavar='KEY=VALUE',
+        help='Override checkpoint model arguments before construction, e.g. mogev2bb_base_model=Ruicheng/moge-2-vitb-normal.',
+    )
 
 def add_data_loading_args(parser, include_split: bool = True):
     if include_split:

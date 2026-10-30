@@ -4,6 +4,22 @@
 type and loading settings come from the checkpoint; use `--dataset-arg KEY=VALUE`
 to override dataset settings for inference.
 
+Use `--model-arg KEY=VALUE` to override model settings before construction. For a
+checkpoint imported from a cluster whose saved MoGe path is unavailable locally:
+
+```bash
+python tools/infer_dataset.py --checkpoint path/to/checkpoint.pth \
+    --model-arg mogev2bb_base_model=Ruicheng/moge-2-vitb-normal \
+    --dataset-arg mono3d_dataset_root=data/monolines3d_imw2020_val_only \
+    --split test --output-dir output/inference --prediction-record
+```
+
+The base model supplies MoGe's architecture; the full LINEA checkpoint then
+restores the trained weights strictly. An existing local MoGe file can also be
+used as the override. A missing `.pt`/`.pth` path raises a local-file error instead
+of being treated as a Hugging Face repository ID. `--model-arg` is also supported
+by `tools/infer_images.py`.
+
 ## Monolines3D dataset structure
 
 By default, the loader recursively searches `mono3d_dataset_root` for scenes

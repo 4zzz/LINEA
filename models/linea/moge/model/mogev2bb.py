@@ -88,8 +88,18 @@ class MoGeV2BB(nn.Module):
         ### Returns:
         - A new instance of `MoGe` with the parameters loaded from the checkpoint.
         """
-        if Path(pretrained_model_name_or_path).exists():
+        if not isinstance(pretrained_model_name_or_path, (str, Path)):
             checkpoint_path = pretrained_model_name_or_path
+        elif Path(pretrained_model_name_or_path).expanduser().is_file():
+            checkpoint_path = Path(pretrained_model_name_or_path).expanduser()
+        elif (isinstance(pretrained_model_name_or_path, Path)
+              or Path(pretrained_model_name_or_path).suffix.lower() in {'.pt', '.pth', '.ckpt'}
+              or str(pretrained_model_name_or_path).startswith(('/', './', '../', '~'))):
+            raise FileNotFoundError(
+                f'MoGe checkpoint file does not exist: {pretrained_model_name_or_path}. '
+                'Provide an existing file or a Hugging Face repository ID such as '
+                'Ruicheng/moge-2-vitb-normal.'
+            )
         else:
             checkpoint_path = hf_hub_download(
                 repo_id=pretrained_model_name_or_path,

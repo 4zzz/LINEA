@@ -133,6 +133,7 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
     model, model_args, model_meta = create_eval_model_from_checkpoint(
         args.checkpoint,
         raw_outputs=True,
+        model_args_overrides=args.model_args_overrides,
     )
 
     if required_dataset_name is not None and model_args.dataset_name != required_dataset_name:

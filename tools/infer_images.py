@@ -383,7 +383,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if shared_k is not None and camera_source is not None:
         raise ImageInferenceError("Use only one of --camera-k and --camera-k-json.")
 
-    inference_model, model_args, model_meta = create_eval_model_from_checkpoint(checkpoint_path, raw_outputs=True)
+    inference_model, model_args, model_meta = create_eval_model_from_checkpoint(
+        checkpoint_path, raw_outputs=True, model_args_overrides=args.model_args_overrides,
+    )
     if args.glb_model and not model_args.linea3d:
         raise ImageInferenceError('--glb-model requires a LINEA3D checkpoint.')
     needs_camera_k = model_meta['needs_camera_k']
