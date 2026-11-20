@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import warnings
 import json
+import math
 import zipfile
 from typing import Tuple, List
 import numpy as np
@@ -301,6 +302,11 @@ class Monolines3D(torch.utils.data.Dataset):
             print("Looking for scenes in '", root_dir, "'...")
             self.scenes = self.find_scene_roots(root_dir)
 
+        # Scale is lightweight scene metadata, independent of annotation
+        # eligibility. Read it once per constructor, including warm lazy loads.
+        self.scene_scale_metadata = {
+            str(scene): self._load_scene_scale(scene) for scene in self.scenes
+        }
         self.used_data = []
         self.entries = []
 
@@ -333,6 +339,7 @@ class Monolines3D(torch.utils.data.Dataset):
                 "scene_root": str(scene_root),
                 "images": self._dir_info(images_dir),
                 "annotations": annotation_source.info(),
+                "scene_scale": self.scene_scale_metadata[str(scene_root)],
                 "used_images": [],
                 "missing_images": [],
                 "bad_annotations": [],
@@ -430,6 +437,7 @@ class Monolines3D(torch.utils.data.Dataset):
                     "sample_id": sample_id_counter,
                     "image_path": str(loadable_image_path),
                     "image_size": image_size,
+                    "scene_metres_per_unit": self.scene_scale_metadata[str(scene_root)]["metres_per_unit"],
                 }
 
                 try:
@@ -550,6 +558,31 @@ class Monolines3D(torch.utils.data.Dataset):
         mean = endpoints.mean(axis=0)
         std = endpoints.std(axis=0)
         return mean, std
+
+    @staticmethod
+    def _load_scene_scale(scene_root):
+        """Load one native-unit-to-metre factor; absent files preserve unit scale."""
+        path = Path(scene_root) / 'scene_scale.json'
+        try:
+            with path.open(encoding='utf-8') as file:
+                record = json.load(file)
+        except FileNotFoundError:
+            return {'metres_per_unit': 1.0, 'file': None}
+        except (OSError, ValueError) as error:
+            raise ValueError(f'Cannot read scene scale {path}: {error}') from error
+        value = record.get('metres_per_unit') if isinstance(record, dict) else None
+        limits = np.finfo(np.float32)
+        numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if numeric:
+            try:
+                value = float(value)
+            except OverflowError:
+                numeric = False
+        if (not numeric or not math.isfinite(value) or value <= 0
+                or value < float(limits.smallest_subnormal) or value > float(limits.max)):
+            raise ValueError(
+                f'Invalid metres_per_unit in {path}: expected a positive finite float32 scalar')
+        return {'metres_per_unit': float(value), 'file': str(path)}
 
     def _get_annotation_source(self, scene_root: Path):
         annotation_path = scene_root / self.scene_annotations_file
@@ -852,6 +885,8 @@ class Monolines3D(torch.utils.data.Dataset):
         target['size'] = np.array([h, w])
 
         target = {k: torch.from_numpy(v) for k, v in target.items()}
+        target['scene_metres_per_unit'] = torch.tensor(
+            entry['scene_metres_per_unit'], dtype=torch.float32)
 
         target['image_path'] = entry['image_path']
 
@@ -871,6 +906,7 @@ class Monolines3D(torch.utils.data.Dataset):
         """Use the same geometry/filtering resolver as eager loading, per sample."""
         entry = reference.copy()
         source = self._annotation_sources[entry['annotation_source']]
+        entry['scene_metres_per_unit'] = self.scene_scale_metadata[source['scene_root']]['metres_per_unit']
         try:
             annotation = self._annotation_reader.load(source, entry['annotation_record'])
             pixel_scale = self._annotation_to_image_scale(annotation, entry['image_size'])

@@ -48,6 +48,7 @@ class LINEACriterion(nn.Module):
         line3d_local_distance_ratio=1.0,
         line3d_local_smooth_l1_beta=0.1,
         line3d_local_terms=None,
+        line3d_use_scene_scale=False,
     ):
         """ Create the criterion.
         Parameters:
@@ -64,6 +65,9 @@ class LINEACriterion(nn.Module):
         self.losses = losses
         self.focal_alpha = focal_alpha
         self.line3d_pred_strategy = line3d_pred_strategy
+        if not isinstance(line3d_use_scene_scale, bool):
+            raise ValueError('line3d_use_scene_scale must be boolean')
+        self.line3d_use_scene_scale = line3d_use_scene_scale
         self.line3d_alignment = line3d_alignment
         self.line3d_loss_type = line3d_loss_type
         self.line3d_smooth_l1_beta = line3d_smooth_l1_beta
@@ -166,6 +170,21 @@ class LINEACriterion(nn.Module):
 
         return losses
 
+    def _line3d_endpoint_multiplier(self, target, reference):
+        """Convert loss endpoints only; alignment and shared geometry stay native."""
+        if not self.line3d_use_scene_scale:
+            return None
+        value = target.get('scene_metres_per_unit', 1.0)
+        if isinstance(value, bool) or (torch.is_tensor(value) and value.dtype == torch.bool):
+            raise ValueError('scene_metres_per_unit must be a positive finite scalar')
+        try:
+            multiplier = torch.as_tensor(value, device=reference.device, dtype=torch.float32).detach()
+        except (TypeError, ValueError, RuntimeError) as error:
+            raise ValueError('scene_metres_per_unit must be a positive finite scalar') from error
+        if multiplier.numel() != 1 or not torch.isfinite(multiplier).all() or not (multiplier > 0).all():
+            raise ValueError('scene_metres_per_unit must be a positive finite scalar')
+        return multiplier.reshape(())
+
     def loss_lines3d(self, outputs, targets, indices, num_boxes, return_alignments=False):
         """Align matched 3D lines once and compute endpoint and optional geometry losses."""
         assert 'pred_lines3d' in outputs
@@ -211,7 +230,9 @@ class LINEACriterion(nn.Module):
             src_pts = src_lines3d.view(-1, 2, 3)
             tgt_pts = tgt_lines3d.view(-1, 2, 3)
 
-            losses, alignment = self._aligned_lines3d_loss(src_pts, tgt_pts)
+            multiplier = self._line3d_endpoint_multiplier(target, src_pts)
+            losses, alignment = self._aligned_lines3d_loss(
+                src_pts, tgt_pts, endpoint_multiplier=multiplier)
             losses_per_image.append(losses.sum())
             if compute_gt_projection_loss or compute_projection_consistency_loss or compute_local_loss:
                 target_pts_ordered = torch.where(
@@ -405,6 +426,9 @@ class LINEACriterion(nn.Module):
 
             src_z = src_lines3d[..., 2]
             tgt_z = tgt_lines3d[..., 2]
+            multiplier = self._line3d_endpoint_multiplier(target, src_z)
+            if multiplier is not None:
+                src_z, tgt_z = src_z.float() * multiplier, tgt_z.float() * multiplier
             tgt_z_swapped = tgt_z[:, [1, 0]]
 
             loss_direct = self._line3d_z_regression_loss(src_z, tgt_z).sum(dim=-1)
@@ -417,20 +441,26 @@ class LINEACriterion(nn.Module):
         loss_line3d_z = torch.stack(losses_per_image).sum() / num_boxes
         return {'loss_line3d_z': loss_line3d_z}
 
-    def _aligned_lines3d_loss(self, src_pts, tgt_pts):
-        # src_pts, tgt_pts: [M, 2, 3]
+    def _aligned_lines3d_loss(self, src_pts, tgt_pts, endpoint_multiplier=None):
+        # src_pts, tgt_pts: [M, 2, 3]. Fit and return geometry in native units.
+        regression_loss = self._line3d_regression_loss
+        if endpoint_multiplier is not None:
+            def regression_loss(prediction, ground_truth):
+                return self._line3d_regression_loss(
+                    prediction.float() * endpoint_multiplier,
+                    ground_truth.float() * endpoint_multiplier)
         tgt_pts_swapped = tgt_pts[:, [1, 0], :]
         scale, shift, initial_use_swapped = fit_matched_lines3d_alignment(
             src_pts,
             tgt_pts,
             self._fit_line3d_alignment,
-            self._line3d_regression_loss,
+            regression_loss,
         )
         src_pts_flat = src_pts.reshape(1, -1, 3)   # [1, 2M, 3]
         src_aligned = scale[:, None, None] * src_pts_flat + shift[:, None, :]
         src_aligned = src_aligned.reshape(-1, 2, 3)
-        loss_direct = self._line3d_regression_loss(src_aligned, tgt_pts)
-        loss_swapped = self._line3d_regression_loss(src_aligned, tgt_pts_swapped)
+        loss_direct = regression_loss(src_aligned, tgt_pts)
+        loss_swapped = regression_loss(src_aligned, tgt_pts_swapped)
 
         loss_direct = loss_direct.sum(dim=(1, 2))
         loss_swapped = loss_swapped.sum(dim=(1, 2))
@@ -949,9 +979,13 @@ class DFINESetCriterion(LINEACriterion):
 @MODULE_BUILD_FUNCS.registe_with_name(module_name='LINEACRITERION')
 def build_criterion(args):
     num_classes = args.num_classes
-    
+    if (getattr(args, 'line3d_use_scene_scale', False)
+            and getattr(args, 'mono3d_normalize_3d_line_space', False)):
+        raise ValueError('line3d_use_scene_scale requires mono3d_normalize_3d_line_space=False')
+
     matcher = build_matcher(args)
     local_loss_kwargs = {
+        'line3d_use_scene_scale': getattr(args, 'line3d_use_scene_scale', False),
         'line3d_local_num_neighbors': getattr(args, 'line3d_local_num_neighbors', 8),
         'line3d_local_radii': getattr(args, 'line3d_local_radii', (0.05, 0.1, 0.2)),
         'line3d_local_distance_ratio': getattr(args, 'line3d_local_distance_ratio', 1.0),

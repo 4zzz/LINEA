@@ -371,6 +371,7 @@ def initialize_lazy_dataset(dataset, root, cache_dir, workers, max_open, require
     dataset.annotation_index_path = str(path)
     counts = dict(dataset.entries.scene_counts)
     dataset.used_data = [{'scene_root': source['scene_root'], 'annotations': source['info'],
+                          'scene_scale': dataset.scene_scale_metadata[source['scene_root']],
                           'lazy_annotations': True, 'used_images_count': counts.get(i, 0),
                           'annotation_index': str(path), 'target_details': 'resolved on access'}
                          for i, source in enumerate(sources)]
