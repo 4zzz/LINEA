@@ -489,6 +489,7 @@ class LINEATransformer(nn.Module):
             spatial_shapes = [[int(self.eval_spatial_size[0] / s), int(self.eval_spatial_size[1] / s)]
                 for s in feat_strides
             ]
+            self._proposal_spatial_shapes = tuple(map(tuple, spatial_shapes))
             output_proposals, output_proposals_valid = self.generate_anchors(spatial_shapes)
             self.register_buffer('output_proposals', output_proposals)
             self.register_buffer('output_proposals_mask', ~output_proposals_valid)
@@ -557,6 +558,13 @@ class LINEATransformer(nn.Module):
             proposals.append(proposal)
         output_proposals = torch.cat(proposals, 1)
         output_proposals_valid = ((output_proposals > 0.01) & (output_proposals < 0.99)).all(-1, keepdim=True)
+        num_valid = int(output_proposals_valid.sum().item())
+        if num_valid < self.num_queries:
+            raise ValueError(
+                f"Cannot select {self.num_queries} queries: only {num_valid} valid anchors "
+                f"for spatial_shapes={spatial_shapes}. Increase the feature-map resolution "
+                "or reduce num_queries."
+            )
         output_proposals = torch.log(output_proposals / (1 - output_proposals))
         output_proposals = output_proposals.masked_fill(~output_proposals_valid, float('inf'))
 
@@ -579,24 +587,28 @@ class LINEATransformer(nn.Module):
         memory = torch.cat(memory, 1) # bs, \sum{hxw}, c 
 
         # two-stage
-        if self.training:
-            output_proposals, output_proposals_valid = self.generate_anchors(spatial_shapes)
-            output_proposals = output_proposals.to(memory.device).repeat(bs, 1, 1)
-            output_memory = memory.masked_fill(~output_proposals_valid.to(memory.device), float(0))
+        # MoGe's token budget can change feature shapes independently of image size.
+        # Reuse fixed-resolution anchors only for the feature pyramid they describe.
+        if (not self.training and hasattr(self, 'output_proposals')
+                and hasattr(self, 'output_proposals_mask')
+                and tuple(spatial_shapes) == self._proposal_spatial_shapes):
+            output_proposals = self.output_proposals
+            output_proposals_valid = ~self.output_proposals_mask
         else:
-            if hasattr(self, 'output_proposals') and hasattr(self, 'output_proposals_mask'):
-                output_proposals = self.output_proposals.repeat(bs, 1, 1)
-                output_memory = memory.masked_fill(self.output_proposals_mask, float(0))
-            else:
-                output_proposals, output_proposals_valid = self.generate_anchors(spatial_shapes)
-                output_proposals = output_proposals.to(memory.device).repeat(bs, 1, 1)
-                output_memory = memory.masked_fill(~output_proposals_valid.to(memory.device), float(0))
+            output_proposals, output_proposals_valid = self.generate_anchors(spatial_shapes)
+        output_proposals = output_proposals.to(memory.device).repeat(bs, 1, 1)
+        output_proposals_valid = output_proposals_valid.to(memory.device)
+        output_memory = memory.masked_fill(~output_proposals_valid, float(0))
 
         output_memory = self.enc_output_norm(self.enc_output(output_memory))
 
         enc_outputs_class_unselected = self.enc_out_class_embed(output_memory)
         topk = self.num_queries
-        topk_proposals = torch.topk(enc_outputs_class_unselected.max(-1)[0], topk, dim=1)[1] # bs, nq
+        # Zeroed features can still receive high scores from the prediction head.
+        # Exclude invalid anchors explicitly so their infinite logits never reach the decoder.
+        scores = enc_outputs_class_unselected.max(-1)[0]
+        scores = scores.masked_fill(~output_proposals_valid.squeeze(-1), float('-inf'))
+        topk_proposals = torch.topk(scores, topk, dim=1)[1] # bs, nq
 
         # gathering memory and proposals
         selected_output_memory = torch.gather(output_memory, 1, topk_proposals.unsqueeze(-1).repeat(1, 1, output_memory.shape[-1]))
