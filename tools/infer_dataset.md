@@ -4,6 +4,32 @@
 type and loading settings come from the checkpoint; use `--dataset-arg KEY=VALUE`
 to override dataset settings for inference.
 
+For a loss-only evaluation using the same FP32 model and criterion as training
+validation, use `tools/eval_dataset.py`:
+
+```bash
+python tools/eval_dataset.py --checkpoint path/to/checkpoint.pth \
+    --model-arg mogev2bb_base_model=Ruicheng/moge-2-vitb-normal \
+    --dataset-arg mono3d_dataset_root=data/monolines3d_imw2020_val_only \
+    --split test --output output/imw2020_test_loss.json
+```
+
+`test` evaluates every eligible sample exactly once, with one image per batch.
+The model stays in its native validation form, without inference deployment,
+training crops, or denoising. The report includes weighted and raw loss averages,
+sample counts, checkpoint epoch, precision, loss settings and elapsed time.
+Use `--device cpu` if no GPU is available. Results are published only after the
+complete dataset pass succeeds with finite metrics.
+
+For a paired comparison, use `tools/compare_dataset_loss.py --checkpoint first.pth
+--compare-checkpoint second.pth` with the same model/dataset override flags and
+`--output comparison.json`. Both models receive each image/target batch from one
+shared loader. The default comparison scores both under `scale_only` and
+`xyz_shift` alignment, using the first checkpoint's common criterion settings.
+It rejects incompatible pixel preprocessing and records the ordered sample list,
+its SHA-256 digest, checkpoint epochs, and available saved train/validation split
+overlap. This avoids comparing losses with different 3D alignment freedoms.
+
 Use `--model-arg KEY=VALUE` to override model settings before construction. For a
 checkpoint imported from a cluster whose saved MoGe path is unavailable locally:
 
