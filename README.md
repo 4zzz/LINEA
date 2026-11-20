@@ -312,6 +312,18 @@ python tools/benchmark/torch_benchmark.py -c ./configs/linea/linea_hgnetv2_${mod
 
 
 <details>
+<summary> Dataset batch inspector: 2D and projected 3D target alignment </summary>
+
+```shell
+python tools/inspect_dataset.py
+```
+
+Choose a dataset root, optional training config, and batch size. Browse actual
+training batches with 2D targets, projected 3D targets, and per-line pixel errors.
+See [the batch inspector guide](tools/inspect_dataset.md) for options and controls.
+</details>
+
+<details>
 <summary> Visualization: Line attention </summary>
   
 ```shell
