@@ -129,6 +129,10 @@ class LINEACriterion(nn.Module):
         """
         assert 'pred_logits' in outputs
         src_logits = outputs['pred_logits']
+        if src_logits.shape[1] == 0:
+            # An all-empty batch has no denoising queries. Focal loss's mean
+            # over that empty dimension would otherwise produce NaN.
+            return {'loss_logits': src_logits.sum() * 0.0}
         idx = self._get_src_permutation_idx(indices)
         target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices)])
         target_classes = torch.full(src_logits.shape[:2], self.num_classes,
@@ -643,13 +647,13 @@ class LINEACriterion(nn.Module):
             dn_neg_idx = []
             for i in range(len(targets)):
                 if len(targets[i]['labels']) > 0:
-                    t = torch.arange(len(targets[i]['labels'])).long().cuda()
+                    t = torch.arange(len(targets[i]['labels']), device=device, dtype=torch.long)
                     t = t.unsqueeze(0).repeat(scalar, 1)
                     tgt_idx = t.flatten()
-                    output_idx = (torch.tensor(range(scalar)) * single_pad).long().cuda().unsqueeze(1) + t
+                    output_idx = torch.arange(scalar, device=device).unsqueeze(1) * single_pad + t
                     output_idx = output_idx.flatten()
                 else:
-                    output_idx = tgt_idx = torch.tensor([]).long().cuda()
+                    output_idx = tgt_idx = torch.empty(0, device=device, dtype=torch.long)
 
                 dn_pos_idx.append((output_idx, tgt_idx))
                 dn_neg_idx.append((output_idx + single_pad // 2, tgt_idx))
@@ -900,13 +904,13 @@ class DFINESetCriterion(LINEACriterion):
             dn_neg_idx = []
             for i in range(len(targets)):
                 if len(targets[i]['labels']) > 0:
-                    t = torch.arange(len(targets[i]['labels'])).long().cuda()
+                    t = torch.arange(len(targets[i]['labels']), device=device, dtype=torch.long)
                     t = t.unsqueeze(0).repeat(scalar, 1)
                     tgt_idx = t.flatten()
-                    output_idx = (torch.tensor(range(scalar)) * single_pad).long().cuda().unsqueeze(1) + t
+                    output_idx = torch.arange(scalar, device=device).unsqueeze(1) * single_pad + t
                     output_idx = output_idx.flatten()
                 else:
-                    output_idx = tgt_idx = torch.tensor([]).long().cuda()
+                    output_idx = tgt_idx = torch.empty(0, device=device, dtype=torch.long)
 
                 dn_pos_idx.append((output_idx, tgt_idx))
                 dn_neg_idx.append((output_idx + single_pad // 2, tgt_idx))

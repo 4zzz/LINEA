@@ -111,25 +111,44 @@ def _get_raw_loss_dict(criterion):
     }
 
 
-def _collect_line3d_depth_stats(outputs, targets):
+@torch.no_grad()
+def _collect_line3d_depth_stats(outputs, targets, *, synchronize=False):
+    """Log available depths without reducing empty tensors.
+
+    Exchange fixed-size summaries before omitting empty GT statistics, so a
+    distributed batch can contain ranks with no remaining line targets.
+    """
     if 'pred_line_depths' not in outputs:
         return {}
 
     pred_depths = outputs['pred_line_depths']
-    stats = {
-        'pred_depth_mean': pred_depths.mean(),
-        'pred_depth_min': pred_depths.min(),
-        'pred_depth_max': pred_depths.max(),
-    }
+    target_depths = [target['lines3d'].reshape(-1, 2, 3)[..., 2].reshape(-1)
+                     for target in targets or () if 'lines3d' in target]
+    tgt_depths = torch.cat(target_depths) if target_depths else pred_depths.new_empty(0)
 
-    if targets and all('lines3d' in t for t in targets):
-        tgt_z = torch.cat([t['lines3d'].view(-1, 2, 3)[..., 2].reshape(-1) for t in targets], dim=0)
-        stats.update({
-            'tgt_depth_mean': tgt_z.mean(),
-            'tgt_depth_min': tgt_z.min(),
-            'tgt_depth_max': tgt_z.max(),
-        })
+    def summarize(depths):
+        depths = depths.detach().float()
+        if not depths.numel():
+            return depths.new_tensor([0., 0., float('inf'), -float('inf')])
+        return torch.stack((depths.new_tensor(depths.numel()), depths.sum(),
+                            depths.min(), depths.max()))
 
+    summary = torch.stack((summarize(pred_depths), summarize(tgt_depths)))
+    summaries = [summary]
+    if synchronize and utils.is_dist_avail_and_initialized():
+        summaries = [torch.empty_like(summary) for _ in range(utils.get_world_size())]
+        torch.distributed.all_gather(summaries, summary)
+    summaries = torch.stack(summaries)
+
+    stats = {}
+    for index, prefix in enumerate(('pred_depth', 'tgt_depth')):
+        count = summaries[:, index, 0].sum()
+        if count.item() > 0:
+            stats.update({
+                f'{prefix}_mean': summaries[:, index, 1].sum() / count,
+                f'{prefix}_min': summaries[:, index, 2].min(),
+                f'{prefix}_max': summaries[:, index, 3].max(),
+            })
     return stats
 
 
@@ -175,8 +194,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         # reduce losses over all GPUs for logging purposes
         loss_dict_reduced = utils.reduce_dict(loss_dict)
         raw_loss_dict_reduced = utils.reduce_dict(_get_raw_loss_dict(criterion))
-        depth_stats = _collect_line3d_depth_stats(outputs, targets)
-        depth_stats_reduced = utils.reduce_dict(depth_stats) if depth_stats else {}
+        depth_stats_reduced = _collect_line3d_depth_stats(outputs, targets, synchronize=True)
         losses_reduced_scaled = sum(loss_dict_reduced.values())
         losses_reduced_raw = sum(raw_loss_dict_reduced.values())
 
@@ -265,8 +283,7 @@ def evaluate(model, criterion, postprocessors, data_loader, device, output_dir, 
         # reduce losses over all GPUs for logging purposes
         loss_dict_reduced = utils.reduce_dict(loss_dict)
         raw_loss_dict_reduced = utils.reduce_dict(_get_raw_loss_dict(criterion))
-        depth_stats = _collect_line3d_depth_stats(outputs, targets)
-        depth_stats_reduced = utils.reduce_dict(depth_stats) if depth_stats else {}
+        depth_stats_reduced = _collect_line3d_depth_stats(outputs, targets, synchronize=True)
         _update_loss_weight_meters(metric_logger, criterion)
         metric_logger.update(
             loss=sum(loss_dict_reduced.values()),

@@ -121,6 +121,9 @@ def prepare_for_cdn(dn_args, training, num_queries, num_classes, hidden_dim, lab
 
         input_query_label = padding_label.repeat(batch_size, 1, 1)
         input_query_lines = padding_lines.repeat(batch_size, 1, 1)
+        if pad_size == 0:
+            # Keep the label embedding in DDP's graph when crops remove every GT.
+            input_query_label = input_query_label + input_label_embed.sum() * 0.0
 
         map_known_indice = torch.empty(0, dtype=torch.long, device=device)
         if len(known_num):
