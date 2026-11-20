@@ -1,4 +1,4 @@
-"""Bucketed, bounded resize/crop batches for Monolines3D training."""
+"""Bucketed, bounded camera-centred crop batches for Monolines3D training."""
 
 from dataclasses import dataclass
 import math
@@ -9,6 +9,34 @@ import torch
 from torch.utils.data import Sampler
 
 from .transforms import _clip_lines3d_to_projected_lines
+
+
+def camera_crop_center(image_size, camera_k=None):
+    """Native principal point, or image centre when no calibration is available."""
+    width, height = image_size
+    if camera_k is None:
+        return width / 2., height / 2.
+    k = torch.as_tensor(camera_k, dtype=torch.float64)
+    if (k.shape != (3, 3) or not torch.isfinite(k).all()
+            or not torch.allclose(k[2], k.new_tensor([0., 0., 1.]), atol=1e-6, rtol=0)):
+        raise ValueError('Camera-centred crops require finite pinhole camera_K [3,3]')
+    cx, cy = float(k[0, 2]), float(k[1, 2])
+    if not (0 < cx < width and 0 < cy < height):
+        raise ValueError('Camera principal point must lie inside the source image for an in-bounds centred crop')
+    return cx, cy
+
+
+def centered_extent(image_size, center, max_upscale):
+    """Largest symmetric footprint about the principal point at the resize cap."""
+    width, height = image_size
+    cx, cy = center
+    max_width, max_height = math.floor(width * max_upscale), math.floor(height * max_upscale)
+    # Calibration/image-size scaling often introduces sub-millipixel roundoff.
+    # Integer crop offsets already allow half a pixel of centring error; do not
+    # shrink a whole 32-pixel block because a boundary misses by a few ulps.
+    tolerance = 1e-3
+    return (min(max_width, 2 * min(cx, width - cx) * max_width / width + tolerance),
+            min(max_height, 2 * min(cy, height - cy) * max_height / height + tolerance))
 
 
 @dataclass(frozen=True)
@@ -57,6 +85,7 @@ class ResizeCropBatchSampler(Sampler):
         self.resolution_cap = (max(max(size) for size in self.sizes) if self.sizes is not None
                                else math.sqrt(pixel_range[1] * max(aspect_range[1], 1 / aspect_range[0])))
         self.max_upscale, self.seed, self.epoch = max_upscale, seed, 0
+        self._crop_centers = {}
         # Read cached image headers, never decode images in the sampler.
         if hasattr(dataset.entries, 'image_sizes'):
             self.image_sizes = dataset.entries.image_sizes
@@ -79,9 +108,24 @@ class ResizeCropBatchSampler(Sampler):
         resolution = min(math.sqrt(width * height), self.resolution_cap)
         return round(math.log2(width / height) * 2), math.floor(math.log2(resolution / 128) * 2)
 
+    def _crop_center(self, index):
+        # Read only this batch's calibration on first use, retaining two scalars
+        # per image. Lazy annotations never need a full startup scan for cropping.
+        if index not in self._crop_centers:
+            if hasattr(self.dataset, 'get_image_camera_K'):
+                camera_k = self.dataset.get_image_camera_K(index)
+            else:
+                camera_k = self.dataset.entries[index].get('camera_K')
+            self._crop_centers[index] = camera_crop_center(self.image_sizes[index], camera_k)
+        return self._crop_centers[index]
+
     def _batch(self, indices, rng):
         widths, heights = zip(*(self.image_sizes[index] for index in indices))
-        max_h, max_w = min(heights) * self.max_upscale, min(widths) * self.max_upscale
+        extents = [centered_extent(self.image_sizes[index], self._crop_center(index), self.max_upscale)
+                   for index in indices]
+        max_w, max_h = min(extent[0] for extent in extents), min(extent[1] for extent in extents)
+        if min(max_w, max_h) < 32:
+            raise ValueError('Insufficient image content around the principal point for a 32-pixel centred crop at batch_crop_max_upscale')
         if self.sizes is None:
             # MoGe's aspect/area sampling, independent of native image size.
             area = rng.uniform(*self.pixel_range)
@@ -116,20 +160,27 @@ class ResizeCropBatchSampler(Sampler):
 
 
 def resize_crop_sample(image, target, request, max_upscale, normalization=None):
-    """Transform PIL pixels, intrinsics and paired segments in pixel space."""
-    rng = random.Random(request.seed)
+    """Centre on the principal point and transform paired pixel/camera geometry.
+
+    Integer crop offsets preserve the existing RGB sampling convention;
+    the resulting principal point is within half a pixel of the canvas centre.
+    CropSample.seed is retained for replay compatibility, not crop translation.
+    """
     height, width = request.height, request.width
     original_w, original_h = image.size
-    scale = max(height / original_h, width / original_w)
-    resized_h = min(math.floor(original_h * max_upscale), max(height, round(original_h * scale)))
-    resized_w = min(math.floor(original_w * max_upscale), max(width, round(original_w * scale)))
-    if resized_h < height or resized_w < width:
-        raise ValueError('Requested crop exceeds batch_crop_max_upscale')
+    cx, cy = camera_crop_center(image.size, target.get('camera_K'))
+    scale = max(height / (2 * min(cy, original_h - cy)),
+                width / (2 * min(cx, original_w - cx)))
+    # Ceil avoids losing the symmetric footprint to integer resize rounding.
+    resized_h = min(math.floor(original_h * max_upscale), max(height, math.ceil(original_h * scale - 1e-9)))
+    resized_w = min(math.floor(original_w * max_upscale), max(width, math.ceil(original_w * scale - 1e-9)))
+    sx, sy = resized_w / original_w, resized_h / original_h
+    left, top = round(cx * sx - width / 2), round(cy * sy - height / 2)
+    if not (0 <= left <= resized_w - width and 0 <= top <= resized_h - height):
+        raise ValueError('Requested camera-centred crop exceeds the in-bounds footprint at batch_crop_max_upscale')
     image = image.resize((resized_w, resized_h), Image.Resampling.BILINEAR)
-    top, left = rng.randrange(resized_h - height + 1), rng.randrange(resized_w - width + 1)
     image = image.crop((left, top, left + width, top + height))
     target = target.copy()
-    sx, sy = resized_w / original_w, resized_h / original_h
     if 'camera_K' in target:
         affine = target['camera_K'].new_tensor([[sx, 0, -left], [0, sy, -top], [0, 0, 1]])
         target['camera_K'] = affine @ target['camera_K']

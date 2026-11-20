@@ -800,6 +800,22 @@ class Monolines3D(torch.utils.data.Dataset):
     def __len__(self):
         return len(self.entries)
 
+    def get_image_camera_K(self, index):
+        """Resolve just one calibration for camera-aware batch-size selection.
+
+        The sampler caches principal points after first use. Reuse the bounded,
+        per-process annotation reader without materializing line/depth targets.
+        """
+        entry = self.entries[index]
+        if not self.lazy_annotations:
+            return entry.get('camera_K')
+        source = self._annotation_sources[entry['annotation_source']]
+        annotation = self._annotation_reader.load(source, entry['annotation_record'])
+        if 'camera' not in annotation or 'K' not in annotation['camera']:
+            return None
+        pixel_scale = self._annotation_to_image_scale(annotation, entry['image_size'])
+        return self.resolve_target_camera(annotation, pixel_scale)
+
     def __getitem__(self, idx):
         from .batch_crop import CropSample, resize_crop_sample
 
