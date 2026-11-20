@@ -30,6 +30,21 @@ def generate_scales(base_size, base_size_repeat):
     return scales
 
 
+class NoPaddingCollateFunction(BaseCollateFunction):
+    """Batch a single evaluation image without changing its pixels or geometry."""
+
+    def __call__(self, items):
+        if len(items) != 1:
+            raise ValueError('no_padding evaluation requires batch_size_val=1')
+        image, target = items[0]
+        if not torch.is_tensor(image) or image.ndim != 3:
+            raise ValueError('no_padding evaluation requires an image tensor [C,H,W]')
+        target = target.copy()
+        target['size'] = torch.tensor(image.shape[-2:], dtype=torch.int64)
+        target['image_size_before_padding'] = target['size'].clone()
+        return image.unsqueeze(0), [target]
+
+
 class BatchImageCollateFunction(BaseCollateFunction):
     def __init__(
         self,

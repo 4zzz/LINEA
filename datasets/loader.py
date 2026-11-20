@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, DistributedSampler
 
-from .collate import BatchImageCollateFunction
+from .collate import BatchImageCollateFunction, NoPaddingCollateFunction
 from .batch_crop import ResizeCropBatchSampler, stack_crop_batch
 
 
@@ -65,7 +65,14 @@ def build_training_dataloader(dataset, args, image_set):
     else:
         sampler = torch.utils.data.SequentialSampler(dataset)
 
-    if hasattr(args.eval_spatial_size, '__len__'):
+    eval_strategy = getattr(args, 'eval_collate_strategy', 'default')
+    if not training and eval_strategy not in {'default', 'no_padding'}:
+        raise ValueError(f'Unknown eval_collate_strategy: {eval_strategy!r}')
+    if not training and eval_strategy == 'no_padding':
+        if args.batch_size_val != 1:
+            raise ValueError('eval_collate_strategy=no_padding requires batch_size_val=1')
+        collate = NoPaddingCollateFunction()
+    elif hasattr(args.eval_spatial_size, '__len__'):
         collate = BatchImageCollateFunction(
             base_size=args.eval_spatial_size[0],
             base_size_repeat=3 if training else None,
