@@ -250,24 +250,28 @@ def save_on_master(*args, **kwargs):
 
 
 def init_distributed_mode(args):
-    try:
-        # https://pytorch.org/docs/stable/elastic/run.html
-        args.rank = int(os.getenv('RANK', -1))
-        args.gpu = args.local_rank = int(os.getenv('LOCAL_RANK', -1))
-        args.world_size = int(os.getenv('WORLD_SIZE', 1))
-
-        torch.cuda.set_device(args.gpu)
-        torch.distributed.init_process_group(init_method='env://', device_id=args.gpu)
-        torch.distributed.barrier()
-        torch.cuda.empty_cache()
-        args.distributed = True
-        setup_for_distributed(get_rank() == 0)
-        print('Initialized distributed mode...')
-    except:
+    launcher_keys = ('RANK', 'LOCAL_RANK', 'WORLD_SIZE')
+    if not any(key in os.environ for key in launcher_keys):
         print('Not using distributed mode')
         args.distributed = False
         args.world_size = 1
         args.rank = 0
-        args.local_rank = 0
+        args.gpu = args.local_rank = 0
         return
-        
+    missing = [key for key in launcher_keys if key not in os.environ]
+    if missing:
+        raise RuntimeError('Incomplete distributed launcher environment: missing ' + ', '.join(missing))
+
+    # A torchrun initialization failure must stop all ranks, rather than start
+    # independent trainers writing to the same experiment directory.
+    args.rank = int(os.environ['RANK'])
+    args.gpu = args.local_rank = int(os.environ['LOCAL_RANK'])
+    args.world_size = int(os.environ['WORLD_SIZE'])
+    torch.cuda.set_device(args.gpu)
+    torch.distributed.init_process_group(backend='nccl', init_method='env://',
+                                         device_id=torch.device('cuda', args.gpu))
+    torch.distributed.barrier()
+    torch.cuda.empty_cache()
+    args.distributed = True
+    setup_for_distributed(get_rank() == 0)
+    print('Initialized distributed mode...')
