@@ -7,7 +7,7 @@ from torchvision.transforms.functional import resize
 
 from .matcher import build_matcher
 
-from .linea_utils import weighting_function, bbox2distance, sigmoid_focal_loss
+from .linea_utils import weighting_function, bbox2distance, sigmoid_focal_loss, unproject_line_endpoints
 
 from ..registry import MODULE_BUILD_FUNCS
 
@@ -29,6 +29,15 @@ class LINEACriterion(nn.Module):
         1) we compute hungarian assignment between ground truth boxes and the outputs of the model
         2) we supervise each pair of matched ground-truth / prediction (supervise class and box)
     """
+    _moge_predictions = {
+        'loss_moge_global': 'points',
+        'loss_moge_local': 'points',
+        'loss_moge_edge': 'points',
+        'loss_moge_normal': 'normal',
+        'loss_moge_mask': 'mask',
+        'loss_moge_scale': 'metric_scale',
+    }
+
     def __init__(
         self,
         num_classes,
@@ -48,7 +57,22 @@ class LINEACriterion(nn.Module):
         line3d_local_distance_ratio=1.0,
         line3d_local_smooth_l1_beta=0.1,
         line3d_local_terms=None,
+        moge_global_loss_kwargs=None,
+        moge_local_loss_kwargs=None,
+        moge_local_levels=(4, 16, 64),
+        moge_local_terms=None,
+        moge_normal_target_source=None,
+        moge_mask_target_source=None,
+        joint_line_point_alignment=False,
+        joint_line_point_weights=(1., 1.),
+        joint_line_point_align_resolution=64,
+        joint_line_point_detach_scale=False,
         line3d_use_scene_scale=False,
+        line3d_final_only=False,
+        line3d_scale_blend_start_step=0,
+        line3d_scale_blend_steps=None,
+        line3d_slope_diagnostics=False,
+        line3d_slope_beta=0.1,
     ):
         """ Create the criterion.
         Parameters:
@@ -61,14 +85,53 @@ class LINEACriterion(nn.Module):
         super().__init__()
         self.num_classes = num_classes
         self.matcher = matcher
-        self.weight_dict = weight_dict
+        # Scheduled training weights belong to the criterion, while checkpoints keep their configured values.
+        self.weight_dict = dict(weight_dict)
         self.losses = losses
+        self.line3d_final_only = line3d_final_only
+        self.final_dn_depth_enabled = weight_dict.get('loss_line3d_dn_final', 0) > 0
+        self.line3d_slope_diagnostics = line3d_slope_diagnostics
+        self.line3d_slope_beta = line3d_slope_beta
+        self.slope_metrics = {}
+        self.validation_metrics = {}
         self.focal_alpha = focal_alpha
         self.line3d_pred_strategy = line3d_pred_strategy
+        self.joint_line_point_alignment = joint_line_point_alignment
+        self.joint_line_point_weights = tuple(joint_line_point_weights)
+        self.joint_line_point_align_resolution = joint_line_point_align_resolution
+        self.joint_line_point_detach_scale = joint_line_point_detach_scale
+        if joint_line_point_alignment:
+            if (len(self.joint_line_point_weights) != 2
+                    or any(isinstance(value, bool) or not math.isfinite(value) or value < 0
+                           for value in self.joint_line_point_weights)
+                    or not any(self.joint_line_point_weights)):
+                raise ValueError('joint_line_point_weights must contain two nonnegative finite branch weights, at least one positive')
+            if (isinstance(joint_line_point_align_resolution, bool)
+                    or not isinstance(joint_line_point_align_resolution, int)
+                    or joint_line_point_align_resolution < 1):
+                raise ValueError('joint_line_point_align_resolution must be a positive integer')
+            if (losses or weight_dict) and (
+                    'lines3d' not in losses or weight_dict.get('loss_line3d', 0) <= 0
+                    or weight_dict.get('loss_moge_global', 0) <= 0):
+                raise ValueError('Joint training requires lines3d losses and positive loss_line3d/loss_moge_global weights')
+        if line3d_scale_blend_steps is not None:
+            if not joint_line_point_alignment or self.joint_line_point_weights[0] != 0:
+                raise ValueError('Scale interpolation requires joint alignment with a dense-only scale fit')
+            if (type(line3d_scale_blend_steps) is not int or line3d_scale_blend_steps < 1
+                    or type(line3d_scale_blend_start_step) is not int or line3d_scale_blend_start_step < 0):
+                raise ValueError('Scale interpolation requires nonnegative start and positive duration in steps')
+        self.line3d_scale_blend_steps = line3d_scale_blend_steps
+        self.line3d_scale_blend_start_step = line3d_scale_blend_start_step
+        self.line3d_dense_scale_fraction = 0.0 if line3d_scale_blend_steps is not None else 1.0
+        if 'lines3d_scale' in losses and (
+                not joint_line_point_alignment or self.joint_line_point_weights[0] != 0):
+            raise ValueError('lines3d_scale requires joint alignment with a dense-only scale fit')
+        if 'loss_line3d_free_scale' in weight_dict and not joint_line_point_alignment:
+            raise ValueError('loss_line3d_free_scale requires joint_line_point_alignment')
         if not isinstance(line3d_use_scene_scale, bool):
             raise ValueError('line3d_use_scene_scale must be boolean')
         self.line3d_use_scene_scale = line3d_use_scene_scale
-        self.line3d_alignment = line3d_alignment
+        self.line3d_alignment = 'scale_only' if joint_line_point_alignment else line3d_alignment
         self.line3d_loss_type = line3d_loss_type
         self.line3d_smooth_l1_beta = line3d_smooth_l1_beta
         self.line3d_z_loss_type = line3d_z_loss_type
@@ -112,9 +175,74 @@ class LINEACriterion(nn.Module):
                 if not math.isfinite(weight) or weight < 0:
                     raise ValueError(f'{name} weight must be nonnegative and finite')
         self.unscaled_loss_dict = {}
+        # Named patch losses preserve MoGe's per-level weighting and sampling
+        # budgets. Keep a private prediction map so one criterion's optional
+        # names never leak into another model's accepted loss keys.
+        self._moge_predictions = dict(self._moge_predictions)
+        self.moge_local_terms = {}
+        if moge_normal_target_source not in (None, 'depth'):
+            raise ValueError("moge_normal_target_source must be None or 'depth'")
+        if moge_mask_target_source not in (None, 'teacher_validity'):
+            raise ValueError("moge_mask_target_source must be None or 'teacher_validity'")
+        self.moge_normal_target_source = moge_normal_target_source
+        self.moge_mask_target_source = moge_mask_target_source
+        if moge_local_terms is not None and not isinstance(moge_local_terms, dict):
+            raise ValueError('moge_local_terms must map names to local-loss options')
+        local_options = {'level', 'align_resolution', 'num_patches', 'beta', 'trunc',
+                         'sparsity_aware', 'improve_weighting'}
+        for name, specification in (moge_local_terms or {}).items():
+            if (not isinstance(name, str) or not name.isidentifier() or name.startswith('_')
+                    or name in {'raw', 'interm', 'pre'} or name.endswith('_raw')):
+                raise ValueError(f'Invalid MoGe local-loss term name: {name!r}')
+            if not isinstance(specification, dict):
+                raise ValueError(f'MoGe local term {name!r} must contain an options dictionary')
+            options = dict(specification)
+            if options.keys() - local_options:
+                raise ValueError(f'Unsupported MoGe local term {name!r}: {sorted(options.keys() - local_options)}')
+            if 'level' not in options:
+                raise ValueError(f'MoGe local term {name!r} requires level')
+            for key in ('level', 'align_resolution', 'num_patches'):
+                if key in options and (isinstance(options[key], bool)
+                        or not isinstance(options[key], int) or options[key] <= 0):
+                    raise ValueError(f'MoGe local term {name!r} {key} must be a positive integer')
+            for key in ('beta', 'trunc'):
+                if key == 'trunc' and options.get(key) is None:
+                    continue
+                if key in options and (isinstance(options[key], bool)
+                        or not isinstance(options[key], (int, float))
+                        or not math.isfinite(options[key]) or options[key] < 0):
+                    raise ValueError(f'MoGe local term {name!r} {key} must be nonnegative and finite')
+            for key in ('sparsity_aware', 'improve_weighting'):
+                if key in options and not isinstance(options[key], bool):
+                    raise ValueError(f'MoGe local term {name!r} {key} must be boolean')
+            loss_name = f'loss_moge_local_{name}'
+            self.moge_local_terms[loss_name] = options
+            self._moge_predictions[loss_name] = 'points'
+        for name, weight in self.weight_dict.items():
+            if name.startswith('loss_moge_'):
+                if name not in self._moge_predictions:
+                    raise ValueError(f'Unknown MoGe loss: {name}')
+                if not math.isfinite(weight) or weight < 0:
+                    raise ValueError(f'{name} weight must be nonnegative and finite')
+        self.moge_global_loss_kwargs = dict(moge_global_loss_kwargs or {})
+        self.moge_local_loss_kwargs = dict(moge_local_loss_kwargs or {})
+        self.moge_local_levels = tuple(moge_local_levels)
+        if (not self.moge_local_levels or any(
+                isinstance(level, bool) or not isinstance(level, int) or level <= 0
+                for level in self.moge_local_levels)):
+            raise ValueError('moge_local_levels must contain positive integers')
+        common_options = {'align_resolution', 'beta', 'trunc', 'sparsity_aware', 'improve_weighting'}
+        for name, options, allowed in (
+            ('moge_global_loss_kwargs', self.moge_global_loss_kwargs, common_options),
+            ('moge_local_loss_kwargs', self.moge_local_loss_kwargs, common_options | {'num_patches'}),
+        ):
+            if options.keys() - allowed:
+                raise ValueError(f'Unsupported {name}: {sorted(options.keys() - allowed)}')
 
     def _reset_unscaled_losses(self):
         self.unscaled_loss_dict = {}
+        self.slope_metrics = {}
+        self.validation_metrics = {}
 
     def _weight_losses(self, losses, suffix=''):
         """Record raw losses for logging, then apply their configured weights."""
@@ -126,6 +254,324 @@ class LINEACriterion(nn.Module):
             self.unscaled_loss_dict[output_name] = value.detach()
             weighted_losses[output_name] = value * self.weight_dict[name]
         return weighted_losses
+
+    def _joint_dense_target(self, prediction, target, allow_missing=False):
+        """Camera-space dense GT on the unpadded content, with invalid GT masked."""
+        height, width = prediction.shape[:2]
+        canvas = (height, width)
+        if 'image_size_before_padding' in target:
+            extent = torch.as_tensor(target['image_size_before_padding']).reshape(-1)
+            if extent.numel() != 2:
+                raise ValueError('Joint alignment needs image_size_before_padding [height,width]')
+            height, width = (int(value) for value in extent.tolist())
+            if not (0 < height <= canvas[0] and 0 < width <= canvas[1]):
+                raise ValueError('Joint alignment content extent lies outside the point map')
+        prediction = prediction[:height, :width].float()
+
+        def spatial(name, tail=()):
+            if name not in target:
+                raise ValueError(f'Joint alignment requires target {name!r}')
+            value = torch.as_tensor(target[name], device=prediction.device).detach()
+            if tuple(value.shape) not in ((height, width, *tail), (*canvas, *tail)):
+                raise ValueError(f'Joint alignment target {name!r} must match image or padded canvas')
+            return value[:height, :width]
+
+        if 'moge_points' in target:
+            points = spatial('moge_points', (3,)).float()
+        elif 'moge_depth' in target:
+            depth = spatial('moge_depth').float()
+            if 'camera_K' not in target:
+                raise ValueError('Joint alignment with moge_depth needs camera_K')
+            k = torch.as_tensor(target['camera_K'], device=prediction.device, dtype=torch.float32).detach()
+            yy, xx = torch.meshgrid(torch.arange(height, device=k.device, dtype=k.dtype),
+                                    torch.arange(width, device=k.device, dtype=k.dtype), indexing='ij')
+            pixels = torch.stack((xx, yy, torch.ones_like(xx)), dim=-1)
+            rays = torch.linalg.solve(k, pixels.reshape(-1, 3).T).T.reshape(height, width, 3)
+            points = rays / rays[..., 2:] * depth[..., None]
+        elif allow_missing:
+            return prediction, torch.zeros_like(prediction), torch.zeros((height, width), device=prediction.device, dtype=torch.bool)
+        else:
+            raise ValueError('Joint alignment requires moge_points or moge_depth in every target')
+        mask = spatial('moge_mask').bool() & torch.isfinite(points).all(-1) & (points[..., 2] > 0)
+        return prediction, points, mask
+
+    def _prepare_joint_alignment(self, outputs, targets, indices=None, allow_missing_dense=False):
+        """Fit once from final predictions and pass that scale to all loss branches."""
+        if not self.joint_line_point_alignment or '_joint_line_point_scales' in outputs:
+            return outputs
+        if outputs.get('points_in_camera_space') is not True:
+            raise ValueError('Joint alignment requires camera-space points from an opt-in LINEA model')
+        points = outputs.get('points')
+        if not torch.is_tensor(points) or points.ndim != 4 or points.shape[-1] != 3 or points.shape[0] != len(targets):
+            raise ValueError('Joint alignment requires dense camera points [B,H,W,3]')
+        if 'pred_lines3d' not in outputs:
+            raise ValueError('Joint alignment requires pred_lines3d')
+        line_weight, point_weight = self.joint_line_point_weights
+        if indices is None:
+            if line_weight == 0:
+                # Dense-reference fitting does not depend on matching or lines.
+                empty = torch.empty(0, device=points.device, dtype=torch.long)
+                indices = [(empty, empty) for _ in targets]
+            else:
+                if self.matcher is None:
+                    raise ValueError('Joint alignment needs matched indices or a matcher')
+                indices = self.matcher(outputs, targets)
+        from .joint_geometry import shared_scale
+        scales, scale_valid = [], []
+        with torch.autocast(device_type=points.device.type, enabled=False):
+            for batch_i, (target, (src_idx, tgt_idx)) in enumerate(zip(targets, indices)):
+                dense_pred, dense_gt, mask = self._joint_dense_target(points[batch_i], target, allow_missing_dense)
+                if line_weight and len(src_idx):
+                    line_pred = outputs['pred_lines3d'][batch_i, src_idx].float().reshape(-1, 2, 3)
+                    line_gt = target['lines3d'][tgt_idx].to(line_pred).detach().reshape(-1, 2, 3)
+                    # Resolve endpoint order before pooling geometry; preliminary
+                    # line-only scales are not used by any regression loss.
+                    _, _, swapped = fit_matched_lines3d_alignment(
+                        line_pred, line_gt, self._fit_line3d_alignment, self._line3d_regression_loss)
+                    line_gt = torch.where(swapped[:, None, None], line_gt[:, [1, 0]], line_gt)
+                else:
+                    # A disabled line contribution must not inspect, fit, or
+                    # backpropagate through sparse geometry while choosing scale.
+                    line_pred = dense_pred.new_empty((0, 2, 3))
+                    line_gt = line_pred
+                valid = bool((line_weight > 0 and len(src_idx) > 0)
+                             or (point_weight > 0 and mask.any()))
+                scale_valid.append(valid)
+                scales.append(shared_scale(
+                    line_pred, line_gt, dense_pred, dense_gt, mask,
+                    line_weight=line_weight, point_weight=point_weight,
+                    resolution=self.joint_line_point_align_resolution,
+                    min_scale=max(1e-6, self.line3d_alignment_min_scale or 0.)))
+        scales = torch.stack(scales)
+        if self.joint_line_point_detach_scale:
+            # Legacy opt-in detaches all consumers. Dense-reference mode below
+            # only needs sparse consumers detached, preserving dense-fit gradients.
+            scales = scales.detach()
+        scale_valid = torch.tensor(scale_valid, device=points.device, dtype=torch.bool)
+
+        def attach(node):
+            if isinstance(node, list):
+                return [attach(value) for value in node]
+            if not isinstance(node, dict):
+                return node
+            result = dict(node)
+            result['_joint_line_point_scales'] = scales
+            result['_joint_line_point_scale_valid'] = scale_valid
+            for key in ('aux_outputs', 'aux_interm_outputs', 'aux_pre_outputs', 'aux_denoise'):
+                if key in result:
+                    result[key] = attach(result[key])
+            return result
+
+        return attach(outputs)
+
+    @staticmethod
+    def _joint_scale_valid(outputs, batch_index):
+        valid = outputs.get('_joint_line_point_scale_valid')
+        return valid is None or bool(valid[batch_index])
+
+    def _joint_scale_for_lines(self, outputs, batch_index):
+        scale = outputs['_joint_line_point_scales'][batch_index]
+        if self.joint_line_point_weights[0] == 0:
+            # The dense branch defines the units. Sparse losses should adapt
+            # their own predictions, rather than pushing the dense scale fit.
+            scale = scale.detach()
+        return scale
+
+    def loss_moge(self, outputs, targets):
+        """Compute dense losses once, optionally reusing the joint line/point scale.
+
+        Targets contain image-aligned moge_points [H,W,3] (or moge_depth [H,W]
+        with pixel-space camera_K), moge_mask [H,W], moge_normal [H,W,3],
+        moge_mask_pos/neg [H,W], and/or scalar moge_metric_scale as needed.
+        Local point loss also needs moge_focal (relative to half the image
+        diagonal), or camera_K. Maps may cover the padded canvas or the extent
+        in image_size_before_padding. No resizing or teacher inference happens
+        here. Each MoGe term is averaged over images, including empty masks.
+        """
+        if self.joint_line_point_alignment:
+            outputs = self._prepare_joint_alignment(outputs, targets)
+        configured = {name for name in self._moge_predictions if name in self.weight_dict}
+        if not configured:
+            return {}
+        reference = next(value for value in outputs.values() if torch.is_tensor(value))
+        # An empty sum stays differentiable even when unused pixels contain Inf.
+        zero = reference.float().reshape(-1)[:0].sum()
+        active = {name for name in configured if self.weight_dict[name] != 0}
+        if not active:
+            return {name: zero for name in configured}
+
+        # Keep the optional geometry dependency out of ordinary line-only runs.
+        from .moge import losses as moge_losses
+
+        predictions = {}
+        for key in {self._moge_predictions[name] for name in active}:
+            value = outputs.get(key)
+            if not torch.is_tensor(value) or value.ndim == 0 or value.shape[0] != len(targets):
+                raise ValueError(f'MoGe loss requires outputs[{key!r}] with batch size {len(targets)}')
+            if key == 'metric_scale':
+                if value.numel() != len(targets):
+                    raise ValueError('MoGe metric_scale must have one scalar per image')
+                value = value.reshape(-1)
+            elif ((key == 'mask' and value.ndim != 3)
+                  or (key != 'mask' and (value.ndim != 4 or value.shape[-1] != 3))):
+                raise ValueError(f'Invalid MoGe {key} shape: {tuple(value.shape)}')
+            predictions[key] = value
+
+        per_image = {name: [] for name in configured}
+        with torch.autocast(device_type=reference.device.type, enabled=False):
+            for image_index, target in enumerate(targets):
+                normal_source = self.moge_normal_target_source if 'loss_moge_normal' in active else None
+                mask_source = self.moge_mask_target_source if 'loss_moge_mask' in active else None
+                if normal_source is not None or mask_source is not None:
+                    # Derive camera-frame GT only after the loader's spatial
+                    # transforms. Explicit target maps retain precedence.
+                    from .moge.utils.targets import prepare_moge_targets
+                    target = prepare_moge_targets(target, normal_source=normal_source, mask_source=mask_source)
+                sample = {key: value[image_index].float() for key, value in predictions.items()}
+                spatial = [value.shape[:2] for key, value in sample.items() if key != 'metric_scale']
+                canvas = tuple(spatial[0]) if spatial else None
+                if any(tuple(shape) != canvas for shape in spatial):
+                    raise ValueError('MoGe prediction maps must share the same spatial dimensions')
+                height, width = canvas if canvas else (0, 0)
+                if canvas and 'image_size_before_padding' in target:
+                    height, width = map(int, target['image_size_before_padding'].tolist())
+                    if not (0 < height <= canvas[0] and 0 < width <= canvas[1]):
+                        raise ValueError('Invalid image_size_before_padding for MoGe predictions')
+                for key in sample:
+                    if key != 'metric_scale':
+                        sample[key] = sample[key][:height, :width]
+
+                def target_tensor(key):
+                    if key not in target:
+                        raise ValueError(f'MoGe loss requires targets[{image_index}][{key!r}]')
+                    return torch.as_tensor(target[key], device=reference.device, dtype=torch.float32).detach()
+
+                def target_map(key, channels=None):
+                    value = target_tensor(key)
+                    tail = () if channels is None else (channels,)
+                    if tuple(value.shape) not in ((height, width, *tail), (*canvas, *tail)):
+                        raise ValueError(
+                            f'MoGe target {key!r} shape {tuple(value.shape)} must match '
+                            f'the input image {(height, width)} or padded canvas {canvas}'
+                        )
+                    return value[:height, :width]
+
+                def target_scalar(key):
+                    value = target_tensor(key)
+                    if value.numel() != 1:
+                        raise ValueError(f'MoGe target {key!r} must be a scalar')
+                    return value.reshape(())
+
+                def camera_k():
+                    value = target_tensor('camera_K')
+                    if value.shape != (3, 3) or not torch.isfinite(value).all():
+                        raise ValueError('MoGe losses need a finite pixel-space camera_K [3,3]')
+                    return value
+
+                def finite_prediction(value, mask, name):
+                    if not torch.isfinite(value[mask]).all():
+                        raise ValueError(f'Non-finite MoGe {name} prediction on supervised pixels')
+
+                values = {name: zero for name in configured}
+                values.update({name: sample[self._moge_predictions[name]].reshape(-1)[:0].sum()
+                               for name in active})
+                if 'points' in sample:
+                    prediction = sample['points']
+                    if 'moge_points' in target:
+                        points = target_map('moge_points', 3)
+                    else:
+                        depth = target_map('moge_depth')
+                        yy, xx = torch.meshgrid(
+                            torch.arange(height, device=reference.device, dtype=torch.float32),
+                            torch.arange(width, device=reference.device, dtype=torch.float32), indexing='ij')
+                        pixels = torch.stack((xx, yy, torch.ones_like(xx)), dim=-1)
+                        rays = torch.linalg.solve(camera_k(), pixels.reshape(-1, 3).T).T.reshape(height, width, 3)
+                        points = rays / rays[..., 2:] * depth[..., None]
+                    mask = (target_map('moge_mask').bool() & torch.isfinite(points).all(-1)
+                            & (points[..., 2] > 0))
+                    if self.joint_line_point_alignment and not self._joint_scale_valid(outputs, image_index):
+                        mask = torch.zeros_like(mask)
+                    finite_prediction(prediction, mask, 'points')
+                    if mask.any():
+                        # Native losses multiply by masks; sanitize invalid GT first
+                        # so masked NaN/Inf values cannot contaminate their arithmetic.
+                        neutral = prediction.new_tensor([0., 0., 1.])
+                        prediction = torch.where(mask[..., None], prediction, neutral)
+                        points = torch.where(mask[..., None], points, neutral)
+                        named_local = {name: options for name, options in self.moge_local_terms.items()
+                                       if name in active}
+                        needs_local = 'loss_moge_local' in active or bool(named_local)
+                        if 'loss_moge_global' in active or needs_local:
+                            fixed_transform = {}
+                            if self.joint_line_point_alignment:
+                                fixed_transform = {
+                                    'fixed_scale': outputs['_joint_line_point_scales'][image_index].reshape(1),
+                                    'fixed_shift': prediction.new_zeros((1, 3)),
+                                }
+                            global_loss, _, scale, _ = moge_losses.affine_invariant_global_loss(
+                                prediction[None], points[None], mask[None],
+                                **self.moge_global_loss_kwargs, **fixed_transform)
+                            if 'loss_moge_global' in active:
+                                values['loss_moge_global'] = global_loss.mean()
+                        if needs_local:
+                            if 'moge_focal' in target:
+                                focal = target_scalar('moge_focal')
+                            else:
+                                focal = 2 * camera_k()[:2, :2].det().abs().sqrt() / math.hypot(height, width)
+                            if not torch.isfinite(focal) or focal <= 0:
+                                raise ValueError('MoGe local loss needs a positive finite focal length')
+                            if 'loss_moge_local' in active:
+                                terms = [moge_losses.affine_invariant_local_loss(
+                                    prediction[None], points[None], mask[None], focal[None], scale.detach(),
+                                    level=level, **self.moge_local_loss_kwargs)[0].mean()
+                                    for level in self.moge_local_levels]
+                                values['loss_moge_local'] = values['loss_moge_local'] + torch.stack(terms).mean()
+                            for name, options in named_local.items():
+                                kwargs = {**self.moge_local_loss_kwargs, **options}
+                                values[name] = values[name] + moge_losses.affine_invariant_local_loss(
+                                    prediction[None], points[None], mask[None], focal[None], scale.detach(),
+                                    **kwargs)[0].mean()
+                        if 'loss_moge_edge' in active and height >= 2 and width >= 2:
+                            # Native edge_loss averages adjacent finite differences;
+                            # an empty axis would otherwise reduce to NaN.
+                            has_neighbours = ((mask[:-1] & mask[1:]).any()
+                                              or (mask[:, :-1] & mask[:, 1:]).any())
+                            if has_neighbours:
+                                values['loss_moge_edge'] = values['loss_moge_edge'] + moge_losses.edge_loss(
+                                    prediction[None], points[None], mask[None])[0].mean()
+
+                if 'normal' in sample:
+                    normal = target_map('moge_normal', 3)
+                    mask = (target_map('moge_mask').bool() & torch.isfinite(normal).all(-1)
+                            & (normal.norm(dim=-1) > 1e-6))
+                    finite_prediction(sample['normal'], mask, 'normal')
+                    prediction = torch.where(mask[..., None], sample['normal'], 1.)
+                    normal = torch.where(mask[..., None], normal, torch.nan)
+                    values['loss_moge_normal'] = moge_losses.normal_map_loss(prediction[None], normal[None])[0].mean()
+
+                if 'mask' in sample:
+                    positive = target_map('moge_mask_pos').bool()
+                    negative = target_map('moge_mask_neg').bool()
+                    if (positive & negative).any():
+                        raise ValueError('MoGe positive and negative mask labels must not overlap')
+                    labelled = positive | negative
+                    finite_prediction(sample['mask'], labelled, 'mask')
+                    prediction = torch.where(labelled, sample['mask'], 0.5)
+                    values['loss_moge_mask'] = moge_losses.mask_bce_loss(
+                        prediction[None], positive[None], negative[None])[0].mean()
+
+                if 'metric_scale' in sample:
+                    scale = target_scalar('moge_metric_scale')
+                    if torch.isfinite(scale) and scale > 0:
+                        prediction = sample['metric_scale']
+                        if not torch.isfinite(prediction) or prediction <= 0:
+                            raise ValueError('MoGe metric_scale prediction must be positive and finite')
+                        values['loss_moge_scale'] = moge_losses.metric_scale_loss(prediction, scale)[0]
+
+                for name in configured:
+                    per_image[name].append(values[name])
+
+        return {name: torch.stack(values).mean() if values else zero for name, values in per_image.items()}
 
     def loss_labels(self, outputs, targets, indices, num_boxes):
         """Classification loss (Binary focal loss)
@@ -170,6 +616,24 @@ class LINEACriterion(nn.Module):
 
         return losses
 
+    @torch.no_grad()
+    def _native_line3d_metric(self, outputs, targets, indices, num_boxes):
+        """Score final matches with the same alignment as a scene-scaling-disabled run."""
+        total = outputs['pred_lines3d'].new_zeros(())
+        for b, ((src, dst), target) in enumerate(zip(indices, targets)):
+            if not len(src):
+                continue
+            scale = None
+            if self.joint_line_point_alignment:
+                if not self._joint_scale_valid(outputs, b):
+                    continue
+                scale = self._joint_scale_for_lines(outputs, b)
+            predicted = outputs['pred_lines3d'][b, src].reshape(-1, 2, 3)
+            gt = target['lines3d'][dst].reshape(-1, 2, 3)
+            errors, _ = self._aligned_lines3d_loss(predicted, gt, fixed_scale=scale)
+            total = total + errors.sum()
+        return total / num_boxes
+
     def _line3d_endpoint_multiplier(self, target, reference):
         """Convert loss endpoints only; alignment and shared geometry stay native."""
         if not self.line3d_use_scene_scale:
@@ -185,14 +649,97 @@ class LINEACriterion(nn.Module):
             raise ValueError('scene_metres_per_unit must be a positive finite scalar')
         return multiplier.reshape(())
 
-    def loss_lines3d(self, outputs, targets, indices, num_boxes, return_alignments=False):
-        """Align matched 3D lines once and compute endpoint and optional geometry losses."""
-        assert 'pred_lines3d' in outputs
+    def update_line3d_scale_blend(self, global_step):
+        if self.line3d_scale_blend_steps is None:
+            return None
+        progress = (global_step - self.line3d_scale_blend_start_step) / self.line3d_scale_blend_steps
+        self.line3d_dense_scale_fraction = min(max(progress, 0.0), 1.0)
+        return self.line3d_dense_scale_fraction
 
+    def _final_dn_depth_loss(self, outputs, targets, regular_scales, num_boxes):
+        """Use positive DN copies only, in the scale fitted to regular queries."""
+        final = outputs['aux_denoise']['aux_outputs'][-1]
+        with torch.autocast(device_type=final['pred_lines'].device.type, enabled=False):
+            xyz = unproject_line_endpoints(final['pred_lines'].float(), final['pred_line_depths'].float(), targets)
+        group_size, groups = self.prep_for_dn(outputs['dn_meta'])
+        total = xyz.reshape(-1)[:0].sum()
+        for image, (target, scale) in enumerate(zip(targets, regular_scales)):
+            if scale is None:
+                continue
+            gt = target['lines3d'].float().reshape(-1, 2, 3)
+            # Each group starts with positives, then padding and negatives.
+            pos = xyz[image].reshape(groups, group_size, 2, 3)[:, :len(gt)]
+            pred = pos.reshape(-1, 2, 3)
+            error, _ = self._aligned_lines3d_loss(
+                pred, gt.repeat(groups, 1, 1), fixed_scale=scale.detach(),
+                endpoint_multiplier=self._line3d_endpoint_multiplier(target, pred))
+            total = total + error.sum() / groups
+        return total / num_boxes
+
+    def _matched_slope_terms(self, outputs, targets, indices, num_boxes, diagnostics):
+        """Compare signed slopes using the correspondence of the projected 2D endpoints."""
+        zero = outputs['pred_line_depths'].float().reshape(-1)[:0].sum()
+        slope_sum = absolute_sum = oracle_sum = zero
+        count = 0
+        for b, ((src, dst), target) in enumerate(zip(indices, targets)):
+            if not len(src):
+                continue
+            gt = target['lines3d'][dst].float().reshape(-1, 2, 3)
+            valid = (gt[..., 2].isfinite() & (gt[..., 2] > 0)).all(-1)
+            uv = outputs['pred_lines'][b, src].detach().float().reshape(-1, 2, 2)
+            gt_uv = target['lines'][dst].reshape_as(uv)
+            # Measure correspondence in pixels, accounting for non-square images.
+            wh = target['size'].flip(0).to(uv)
+            direct_error = ((uv - gt_uv) * wh).square().sum((1, 2))
+            reversed_error = ((uv - gt_uv.flip(1)) * wh).square().sum((1, 2))
+            swapped = reversed_error < direct_error
+            gt_z = gt[valid, :, 2]
+            gt_z = torch.where(swapped[valid, None], gt_z.flip(1), gt_z)
+            # Matcher indices can be on CPU. Mask the gathered depths on their own device.
+            z = outputs['pred_line_depths'][b, src][valid].float()
+            slope = (z[:, 0] - z[:, 1]) / z.sum(-1)
+            target_slope = (gt_z[:, 0] - gt_z[:, 1]) / gt_z.sum(-1)
+            count += len(z)
+            slope_sum = slope_sum + F.smooth_l1_loss(slope, target_slope, reduction='sum', beta=self.line3d_slope_beta)
+            if diagnostics:
+                absolute_sum = absolute_sum + (slope - target_slope).abs().sum()
+                # Give GT depths the predicted harmonic midpoint depth. Keep the
+                # predicted rays, query matches and invalid-slope lines unchanged.
+                xyz = outputs['pred_lines3d'][b, src].float().reshape_as(gt).clone()
+                ratio = gt_z.reciprocal().sum(-1) / z.reciprocal().sum(-1)
+                xyz[valid] *= (gt_z * ratio[:, None] / z).unsqueeze(-1)
+                errors, _ = self._aligned_lines3d_loss(
+                    xyz, gt, endpoint_multiplier=self._line3d_endpoint_multiplier(target, xyz))
+                oracle_sum = oracle_sum + errors.sum()
+        if diagnostics:
+            self.slope_metrics = {'slope_abs_sum': absolute_sum.detach(), 'slope_count': zero.new_tensor(count),
+                                  'line3d_gt_slope_oracle': oracle_sum.detach() / num_boxes}
+        if self.weight_dict.get('loss_line3d_slope', 0) > 0:
+            denominator = zero.new_tensor(float(count))
+            if is_dist_avail_and_initialized():
+                torch.distributed.all_reduce(denominator)
+            return {'loss_line3d_slope': slope_sum / (denominator.clamp_min(1) / get_world_size())}
+        return {}
+
+    def loss_lines3d(self, outputs, targets, indices, num_boxes, return_alignments=False):
+        """Compute aligned endpoint and optional geometry losses for matched lines."""
+        assert 'pred_lines3d' in outputs
+        if self.joint_line_point_alignment:
+            outputs = self._prepare_joint_alignment(
+                outputs, targets, indices, allow_missing_dense=return_alignments)
+
+        free_scale_loss_name = 'loss_line3d_free_scale'
+        compute_free_scale_loss = free_scale_loss_name in self.weight_dict and not return_alignments
+        # Validation and exported alignments use a fixed dense-reference protocol.
+        dense_fraction = self.line3d_dense_scale_fraction if self.training and not return_alignments else 1.0
+        blend_scale = dense_fraction < 1.0
+        free_scale_losses = []
         losses_per_image = []
         projection_losses_per_image = []
         projection_consistency_losses_per_image = []
         alignments = []
+        dn_depth = self.final_dn_depth_enabled and self.training and not return_alignments and 'aux_denoise' in outputs
+        regular_scales = []
         local_groups = {'loss_line3d_local': self.line3d_local_radii}
         local_groups.update({f'loss_line3d_local_{name}': (radius,)
                              for name, radius in self.line3d_local_terms.items()})
@@ -219,8 +766,11 @@ class LINEACriterion(nn.Module):
         )
 
         for batch_i, ((src_idx, tgt_idx), target) in enumerate(zip(indices, targets)):
-            if len(src_idx) == 0:
+            valid_scale = not self.joint_line_point_alignment or self._joint_scale_valid(outputs, batch_i)
+            if len(src_idx) == 0 or not (valid_scale or compute_free_scale_loss or blend_scale):
                 alignments.append(None)
+                if dn_depth:
+                    regular_scales.append(None)
                 continue
 
             src_lines3d = outputs['pred_lines3d'][batch_i, src_idx]   # [M, 6]
@@ -231,9 +781,28 @@ class LINEACriterion(nn.Module):
             tgt_pts = tgt_lines3d.view(-1, 2, 3)
 
             multiplier = self._line3d_endpoint_multiplier(target, src_pts)
-            losses, alignment = self._aligned_lines3d_loss(
-                src_pts, tgt_pts, endpoint_multiplier=multiplier)
+            if compute_free_scale_loss or blend_scale:
+                with torch.autocast(device_type=src_pts.device.type, enabled=False):
+                    free_error, free_alignment = self._aligned_lines3d_loss(
+                        src_pts.float(), tgt_pts.float(), endpoint_multiplier=multiplier)
+                if compute_free_scale_loss:
+                    free_scale_losses.append(free_error.sum())
+            if not (valid_scale or blend_scale):
+                alignments.append(None)
+                continue
+
+            if blend_scale and (dense_fraction == 0.0 or not valid_scale):
+                losses, alignment = free_error, free_alignment
+            else:
+                scale = (self._joint_scale_for_lines(outputs, batch_i)
+                         if self.joint_line_point_alignment else None)
+                if blend_scale:
+                    scale = free_alignment['scale'].lerp(scale, dense_fraction)
+                losses, alignment = self._aligned_lines3d_loss(
+                    src_pts, tgt_pts, fixed_scale=scale, endpoint_multiplier=multiplier)
             losses_per_image.append(losses.sum())
+            if dn_depth:
+                regular_scales.append(alignment['scale'])
             if compute_gt_projection_loss or compute_projection_consistency_loss or compute_local_loss:
                 target_pts_ordered = torch.where(
                     alignment['final_use_swapped'][:, None, None],
@@ -311,28 +880,25 @@ class LINEACriterion(nn.Module):
         if return_alignments:
             return alignments
 
-        if len(losses_per_image) == 0:
-            zero = outputs['pred_lines3d'].sum() * 0.0
-            result = {'loss_line3d': zero}
-            result.update({name: zero for name in local_groups})
-            if compute_gt_projection_loss:
-                result['loss_line3d_projection'] = zero
-            if compute_projection_consistency_loss:
-                result['loss_line3d_projection_consistency'] = zero
-            return result
-
-        result = {'loss_line3d': torch.stack(losses_per_image).sum() / num_boxes}
+        zero = outputs['pred_lines3d'].reshape(-1)[:0].sum()
+        result = {'loss_line3d': torch.stack(losses_per_image).sum() / num_boxes if losses_per_image else zero}
+        if dn_depth:
+            result['loss_line3d_dn_final'] = self._final_dn_depth_loss(outputs, targets, regular_scales, num_boxes)
+        diagnostics = self.line3d_slope_diagnostics and not self.training
+        if diagnostics or self.weight_dict.get('loss_line3d_slope', 0) > 0:
+            result.update(self._matched_slope_terms(outputs, targets, indices, num_boxes, diagnostics))
+        if compute_free_scale_loss:
+            result[free_scale_loss_name] = (
+                torch.stack(free_scale_losses).sum() / num_boxes if free_scale_losses else zero)
         for name, values in local_losses_per_image.items():
-            result[name] = (torch.stack(values).sum() / num_boxes
-                            if values else outputs['pred_lines3d'].sum() * 0.0)
+            result[name] = torch.stack(values).sum() / num_boxes if values else zero
         if compute_gt_projection_loss:
             result['loss_line3d_projection'] = (
-                torch.stack(projection_losses_per_image).sum() / num_boxes
-            )
+                torch.stack(projection_losses_per_image).sum() / num_boxes if projection_losses_per_image else zero)
         if compute_projection_consistency_loss:
             result['loss_line3d_projection_consistency'] = (
                 torch.stack(projection_consistency_losses_per_image).sum() / num_boxes
-            )
+                if projection_consistency_losses_per_image else zero)
         return result
 
     def _line3d_local_loss(self, aligned_pts, target_pts, target_lines2d, line_ids,
@@ -412,19 +978,50 @@ class LINEACriterion(nn.Module):
                     torch.cat(endpoint_support, dim=1).view(len(radii), num_lines, 2))
         return torch.cat(endpoint_losses).view(num_lines, 2).mean(-1)
 
+    def loss_lines3d_scale(self, outputs, targets, indices, num_boxes):
+        """Supervise the per-image gain from sparse native units to MoGe units."""
+        outputs = self._prepare_joint_alignment(outputs, targets, indices)
+        unscaled = outputs['pred_lines3d_unscaled']
+        log_scales = outputs['pred_line_log_scale'].float()
+        fitted_targets = []
+        image_indices = []
+        with torch.no_grad(), torch.autocast(device_type=unscaled.device.type, enabled=False):
+            for i, ((src_idx, tgt_idx), target) in enumerate(zip(indices, targets)):
+                if len(src_idx) == 0 or not self._joint_scale_valid(outputs, i):
+                    continue
+                src_pts = unscaled[i, src_idx].float().reshape(-1, 2, 3)
+                tgt_pts = target['lines3d'][tgt_idx].float().reshape(-1, 2, 3)
+                multiplier = self._line3d_endpoint_multiplier(target, src_pts)
+                _, line_fit = self._aligned_lines3d_loss(src_pts, tgt_pts, endpoint_multiplier=multiplier)
+                scales = torch.stack((line_fit['scale'].reshape(()), self._joint_scale_for_lines(outputs, i)))
+                if not (torch.isfinite(scales) & (scales > 0)).all():
+                    continue
+                fitted_targets.append(scales[0].log() - scales[1].log())
+                image_indices.append(i)
+
+        if not fitted_targets:
+            return {'loss_line3d_scale': log_scales[:0].sum()}
+        loss = F.smooth_l1_loss(log_scales[image_indices], torch.stack(fitted_targets), beta=0.1)
+        return {'loss_line3d_scale': loss}
+
     def loss_lines3d_z(self, outputs, targets, indices, num_boxes):
         assert 'pred_lines3d' in outputs
+        if self.joint_line_point_alignment:
+            outputs = self._prepare_joint_alignment(outputs, targets, indices)
 
         losses_per_image = []
 
         for batch_i, ((src_idx, tgt_idx), target) in enumerate(zip(indices, targets)):
-            if len(src_idx) == 0:
+            if (len(src_idx) == 0 or (self.joint_line_point_alignment
+                    and not self._joint_scale_valid(outputs, batch_i))):
                 continue
 
             src_lines3d = outputs['pred_lines3d'][batch_i, src_idx].view(-1, 2, 3)
             tgt_lines3d = target['lines3d'][tgt_idx].view(-1, 2, 3)
 
             src_z = src_lines3d[..., 2]
+            if self.joint_line_point_alignment:
+                src_z = src_z * self._joint_scale_for_lines(outputs, batch_i)
             tgt_z = tgt_lines3d[..., 2]
             multiplier = self._line3d_endpoint_multiplier(target, src_z)
             if multiplier is not None:
@@ -441,7 +1038,7 @@ class LINEACriterion(nn.Module):
         loss_line3d_z = torch.stack(losses_per_image).sum() / num_boxes
         return {'loss_line3d_z': loss_line3d_z}
 
-    def _aligned_lines3d_loss(self, src_pts, tgt_pts, endpoint_multiplier=None):
+    def _aligned_lines3d_loss(self, src_pts, tgt_pts, fixed_scale=None, endpoint_multiplier=None):
         # src_pts, tgt_pts: [M, 2, 3]. Fit and return geometry in native units.
         regression_loss = self._line3d_regression_loss
         if endpoint_multiplier is not None:
@@ -450,12 +1047,17 @@ class LINEACriterion(nn.Module):
                     prediction.float() * endpoint_multiplier,
                     ground_truth.float() * endpoint_multiplier)
         tgt_pts_swapped = tgt_pts[:, [1, 0], :]
-        scale, shift, initial_use_swapped = fit_matched_lines3d_alignment(
-            src_pts,
-            tgt_pts,
-            self._fit_line3d_alignment,
-            regression_loss,
-        )
+        if fixed_scale is None:
+            scale, shift, initial_use_swapped = fit_matched_lines3d_alignment(
+                src_pts,
+                tgt_pts,
+                self._fit_line3d_alignment,
+                regression_loss,
+            )
+        else:
+            scale = fixed_scale.reshape(1)
+            shift = src_pts.new_zeros((1, 3))
+            initial_use_swapped = None
         src_pts_flat = src_pts.reshape(1, -1, 3)   # [1, 2M, 3]
         src_aligned = scale[:, None, None] * src_pts_flat + shift[:, None, :]
         src_aligned = src_aligned.reshape(-1, 2, 3)
@@ -465,6 +1067,8 @@ class LINEACriterion(nn.Module):
         loss_direct = loss_direct.sum(dim=(1, 2))
         loss_swapped = loss_swapped.sum(dim=(1, 2))
         final_use_swapped = loss_swapped < loss_direct
+        if initial_use_swapped is None:
+            initial_use_swapped = final_use_swapped
         aligned_error = torch.minimum(loss_direct, loss_swapped)
 
         return aligned_error, {
@@ -596,18 +1200,24 @@ class LINEACriterion(nn.Module):
         tgt_idx = torch.cat([tgt for (_, tgt) in indices])
         return batch_idx, tgt_idx
 
+    @property
+    def auxiliary_losses(self):
+        final_only = ('lines3d', 'lines3d_z', 'lines3d_scale') if self.line3d_final_only else ('lines3d_scale',)
+        return [loss for loss in self.losses if loss not in final_only]
+
     def get_loss(self, loss, outputs, targets, indices, num_boxes, **kwargs):
         loss_map = {
             'labels': self.loss_labels,
             'lines': self.loss_lines,
             'lines3d': self.loss_lines3d,
             'lines3d_z': self.loss_lines3d_z,
+            'lines3d_scale': self.loss_lines3d_scale,
             'lmap': self.loss_lmap,
         }
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
 
-    def forward(self, outputs, targets, return_indices=False):
+    def forward(self, outputs, targets, return_indices=False, *, indices=None):
         """ This performs the loss computation.
         Parameters:
              outputs: dict of tensors, see the output specification of the model for the format
@@ -619,7 +1229,8 @@ class LINEACriterion(nn.Module):
         """
         outputs_without_aux = {k: v for k, v in outputs.items() if 'aux' not in k}
         device = next(iter(outputs.values())).device
-        indices = self.matcher(outputs_without_aux, targets)
+        if indices is None:
+            indices = self.matcher(outputs_without_aux, targets)
         if return_indices:
             return indices
         self._reset_unscaled_losses()
@@ -631,21 +1242,27 @@ class LINEACriterion(nn.Module):
             torch.distributed.all_reduce(num_boxes)
         num_boxes = torch.clamp(num_boxes / get_world_size(), min=1).item()
 
-        # Compute all the requested losses
-        losses = {}
+        # Fit only from final predictions; all decoder layers reuse this scale.
+        outputs = self._prepare_joint_alignment(outputs, targets, indices)
+        # Dense backbone losses are computed once, outside all decoder/DN loops.
+        losses = self._weight_losses(self.loss_moge(outputs, targets))
 
         for loss in self.losses:
             indices_in = indices
             num_boxes_in = num_boxes
+            if loss == 'lines3d' and self.line3d_use_scene_scale and not self.training:
+                self.validation_metrics['loss_line3d_native_raw'] = self._native_line3d_metric(
+                    outputs, targets, indices_in, num_boxes_in)
             l_dict = self.get_loss(loss, outputs, targets, indices_in, num_boxes_in)
             l_dict = self._weight_losses(l_dict)
             losses.update(l_dict)
 
+        auxiliary_losses = self.auxiliary_losses
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
         if 'aux_outputs' in outputs:
             for idx, aux_outputs in enumerate(outputs['aux_outputs']):
                 indices = self.matcher(aux_outputs, targets)
-                for loss in self.losses:      
+                for loss in auxiliary_losses:
                     l_dict = self.get_loss(loss, aux_outputs, targets, indices, num_boxes)
                     l_dict = self._weight_losses(l_dict, suffix=f'_{idx}')
                     losses.update(l_dict)
@@ -654,7 +1271,7 @@ class LINEACriterion(nn.Module):
         if 'aux_interm_outputs' in outputs:
             interm_outputs = outputs['aux_interm_outputs']
             indices = self.matcher(interm_outputs, targets)
-            for loss in self.losses:
+            for loss in auxiliary_losses:
                 l_dict = self.get_loss(loss, interm_outputs, targets, indices, num_boxes)
                 l_dict = self._weight_losses(l_dict, suffix='_interm')
                 losses.update(l_dict)
@@ -663,7 +1280,7 @@ class LINEACriterion(nn.Module):
         if 'aux_pre_outputs' in outputs:
             pre_outputs = outputs['aux_pre_outputs']
             indices = self.matcher(pre_outputs, targets)
-            for loss in self.losses:
+            for loss in auxiliary_losses:
                 l_dict = self.get_loss(loss, pre_outputs, targets, indices, num_boxes)
                 l_dict = self._weight_losses(l_dict, suffix='_pre')
                 losses.update(l_dict)
@@ -693,7 +1310,7 @@ class LINEACriterion(nn.Module):
             # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
             if 'aux_outputs' in dn_outputs:
                 for idx, aux_outputs in enumerate(dn_outputs['aux_outputs']):
-                    for loss in self.losses:
+                    for loss in auxiliary_losses:
                         l_dict = self.get_loss(loss, aux_outputs, targets, dn_pos_idx, num_boxes*scalar)
                         l_dict = self._weight_losses(l_dict, suffix=f'_dn_{idx}')
                         losses.update(l_dict)
@@ -701,7 +1318,7 @@ class LINEACriterion(nn.Module):
             if 'aux_pre_outputs' in dn_outputs:
                 aux_outputs_known = dn_outputs['aux_pre_outputs']
                 l_dict={}
-                for loss in self.losses:
+                for loss in auxiliary_losses:
                     l_dict.update(self.get_loss(loss, aux_outputs_known, targets, dn_pos_idx, num_boxes*scalar))
                 l_dict = self._weight_losses(l_dict, suffix='_pre_dn')
                 losses.update(l_dict)
@@ -822,6 +1439,9 @@ class DFINESetCriterion(LINEACriterion):
         loss_map = {
             'labels': self.loss_labels,
             'lines': self.loss_lines,
+            'lines3d': self.loss_lines3d,
+            'lines3d_z': self.loss_lines3d_z,
+            'lines3d_scale': self.loss_lines3d_scale,
             'lmap': self.loss_lmap,
             'local': self.loss_local,
         }
@@ -880,22 +1500,28 @@ class DFINESetCriterion(LINEACriterion):
             torch.distributed.all_reduce(num_boxes)
         num_boxes = torch.clamp(num_boxes / get_world_size(), min=1).item()
 
-        # Compute all the requested losses
-        losses = {}
+        # Fit only from final predictions; all decoder layers reuse this scale.
+        outputs = self._prepare_joint_alignment(outputs, targets, indices)
+        # Dense backbone losses are computed once, outside all decoder/DN loops.
+        losses = self._weight_losses(self.loss_moge(outputs, targets))
 
         for loss in self.losses:
             indices_in = indices_go if loss in ['lines', 'local'] else indices
             num_boxes_in = num_boxes_go if loss in ['lines', 'local'] else num_boxes
+            if loss == 'lines3d' and self.line3d_use_scene_scale and not self.training:
+                self.validation_metrics['loss_line3d_native_raw'] = self._native_line3d_metric(
+                    outputs, targets, indices_in, num_boxes_in)
             l_dict = self.get_loss(loss, outputs, targets, indices_in, num_boxes_in)
             l_dict = self._weight_losses(l_dict)
             losses.update(l_dict)
 
+        auxiliary_losses = self.auxiliary_losses
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
         if 'aux_outputs' in outputs:
             for idx, aux_outputs in enumerate(outputs['aux_outputs']):
                 aux_outputs['up'], aux_outputs['reg_scale'] = outputs['up'], outputs['reg_scale']
                 # indices = self.matcher(aux_outputs, targets)
-                for loss in self.losses:      
+                for loss in auxiliary_losses:
                     indices_in = indices_go if loss in ['lines', 'local'] else cached_indices[idx]
                     num_boxes_in = num_boxes_go if loss in ['lines', 'local'] else num_boxes
                     l_dict = self.get_loss(loss, aux_outputs, targets, indices_in, num_boxes_in)
@@ -906,7 +1532,7 @@ class DFINESetCriterion(LINEACriterion):
         if 'aux_interm_outputs' in outputs:
             interm_outputs = outputs['aux_interm_outputs']
             # indices = self.matcher(interm_outputs, targets)
-            for loss in self.losses:
+            for loss in auxiliary_losses:
                 indices_in = indices_go if loss in ['lines', 'local'] else cached_indices_enc[0]
                 num_boxes_in = num_boxes_go if loss in ['lines', 'local'] else num_boxes
                 l_dict = self.get_loss(loss, interm_outputs, targets, indices_in, num_boxes_in)
@@ -917,7 +1543,7 @@ class DFINESetCriterion(LINEACriterion):
         if 'aux_pre_outputs' in outputs:
             pre_outputs = outputs['aux_pre_outputs']
             # indices = self.matcher(pre_outputs, targets)
-            for loss in self.losses:
+            for loss in auxiliary_losses:
                 indices_in = indices_go if loss in ['lines', 'local'] else cached_indices[-1]
                 num_boxes_in = num_boxes_go if loss in ['lines', 'local'] else num_boxes
                 l_dict = self.get_loss(loss, pre_outputs, targets, indices_in, num_boxes_in)
@@ -954,7 +1580,7 @@ class DFINESetCriterion(LINEACriterion):
                     aux_outputs['reg_scale'] = outputs['reg_scale']
                     aux_outputs['up'] = outputs['up']
                     # indices = self.matcher(aux_outputs, targets)
-                    for loss in self.losses:
+                    for loss in auxiliary_losses:
                         l_dict = self.get_loss(loss, aux_outputs, targets, dn_pos_idx, num_boxes*scalar)
                         l_dict = self._weight_losses(l_dict, suffix=f'_dn_{idx}')
                         losses.update(l_dict)
@@ -962,7 +1588,7 @@ class DFINESetCriterion(LINEACriterion):
             if 'aux_pre_outputs' in dn_outputs:
                 aux_outputs_known = dn_outputs['aux_pre_outputs']
                 l_dict={}
-                for loss in self.losses:
+                for loss in auxiliary_losses:
                     l_dict.update(self.get_loss(loss, aux_outputs_known, targets, dn_pos_idx, num_boxes*scalar))
                 l_dict = self._weight_losses(l_dict, suffix='_pre_dn')
                 losses.update(l_dict)
@@ -979,18 +1605,50 @@ class DFINESetCriterion(LINEACriterion):
 @MODULE_BUILD_FUNCS.registe_with_name(module_name='LINEACRITERION')
 def build_criterion(args):
     num_classes = args.num_classes
+    diagnostics = getattr(args, 'line3d_slope_diagnostics', False)
+    slope_beta = getattr(args, 'line3d_slope_beta', 0.1)
+    dn_weight = args.weight_dict.get('loss_line3d_dn_final', 0)
+    slope_weight = args.weight_dict.get('loss_line3d_slope', 0)
+    if any(not math.isfinite(v) or v < 0 for v in (dn_weight, slope_weight, slope_beta)):
+        raise ValueError('Final DN and slope loss weights and line3d_slope_beta must be finite and nonnegative')
+    if dn_weight or slope_weight or diagnostics:
+        if dn_weight and args.weight_dict.get('loss_line3d', 0) <= 0:
+            raise ValueError('Final DN depth supervision requires a positive base loss_line3d weight')
+        if not getattr(args, 'line_depth_attention', False) or 'lines3d' not in args.losses:
+            raise ValueError('One-shot depth supervision requires line_depth_attention and lines3d loss')
+        if (dn_weight or diagnostics) and (getattr(args, 'line3d_alignment', None) != 'scale_only'
+                                           or getattr(args, 'joint_line_point_alignment', False)):
+            raise ValueError('Final DN depth supervision and the slope oracle use regular-query scale_only alignment')
+        if (slope_weight or diagnostics) and getattr(args, 'line_depth_parameterization', None) != 'midpoint_inverse_depth_slope':
+            raise ValueError('Signed slope supervision and diagnostics require midpoint_inverse_depth_slope')
     if (getattr(args, 'line3d_use_scene_scale', False)
             and getattr(args, 'mono3d_normalize_3d_line_space', False)):
         raise ValueError('line3d_use_scene_scale requires mono3d_normalize_3d_line_space=False')
 
     matcher = build_matcher(args)
     local_loss_kwargs = {
+        'line3d_slope_diagnostics': diagnostics,
+        'line3d_slope_beta': slope_beta,
         'line3d_use_scene_scale': getattr(args, 'line3d_use_scene_scale', False),
         'line3d_local_num_neighbors': getattr(args, 'line3d_local_num_neighbors', 8),
         'line3d_local_radii': getattr(args, 'line3d_local_radii', (0.05, 0.1, 0.2)),
         'line3d_local_distance_ratio': getattr(args, 'line3d_local_distance_ratio', 1.0),
         'line3d_local_smooth_l1_beta': getattr(args, 'line3d_local_smooth_l1_beta', 0.1),
         'line3d_local_terms': getattr(args, 'line3d_local_terms', None),
+        'moge_global_loss_kwargs': getattr(args, 'moge_global_loss_kwargs', None),
+        'moge_local_loss_kwargs': getattr(args, 'moge_local_loss_kwargs', None),
+        'moge_local_levels': getattr(args, 'moge_local_levels', (4, 16, 64)),
+        'moge_local_terms': getattr(args, 'moge_local_terms', None),
+        'moge_normal_target_source': getattr(args, 'moge_normal_target_source', None),
+        'moge_mask_target_source': getattr(args, 'moge_mask_target_source', None),
+        'joint_line_point_alignment': getattr(args, 'joint_line_point_alignment', False),
+        'line3d_final_only': (getattr(args, 'line_neck_channels', None) is not None
+                              or getattr(args, 'line_depth_attention', False)),
+        'line3d_scale_blend_start_step': getattr(args, 'line3d_scale_blend_start_step', 0),
+        'line3d_scale_blend_steps': getattr(args, 'line3d_scale_blend_steps', None),
+        'joint_line_point_weights': getattr(args, 'joint_line_point_weights', (1., 1.)),
+        'joint_line_point_align_resolution': getattr(args, 'joint_line_point_align_resolution', 64),
+        'joint_line_point_detach_scale': getattr(args, 'joint_line_point_detach_scale', False),
     }
 
     if args.criterion_type == 'default':
@@ -1016,7 +1674,15 @@ def build_criterion(args):
     elif args.criterion_type == 'dfine':
         criterion = DFINESetCriterion(num_classes, matcher=matcher, weight_dict=args.weight_dict,
                              focal_alpha=args.focal_alpha, reg_max=args.reg_max, losses=args.losses,
-                             **local_loss_kwargs)
+                             **local_loss_kwargs,
+                             **({
+                                 'line3d_pred_strategy': getattr(args, 'line3d_pred_strategy', 'direct'),
+                                 'line3d_loss_type': getattr(args, 'line3d_loss_type', 'l1'),
+                                 'line3d_smooth_l1_beta': getattr(args, 'line3d_smooth_l1_beta', 1.0),
+                                 'line3d_z_loss_type': getattr(args, 'line3d_z_loss_type', 'l1'),
+                                 'line3d_projection_smooth_l1_beta': getattr(args, 'line3d_projection_smooth_l1_beta', 0.01),
+                                 'line3d_alignment_min_scale': getattr(args, 'line3d_alignment_min_scale', None),
+                             } if getattr(args, 'joint_line_point_alignment', False) else {}))
     else:
         raise Exception(f"Criterion type: {args.criterion_type}.We only support two classes: 'default' and 'dfine'. ")
 
