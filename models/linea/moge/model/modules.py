@@ -79,6 +79,7 @@ class DINOv2Encoder(nn.Module):
         super(DINOv2Encoder, self).__init__()
 
         self.intermediate_layers = intermediate_layers
+        self.out_channels = dim_out
 
         # Load the backbone
         self.hub_loader = getattr(importlib.import_module(".dinov2.hub.backbones", __package__), backbone)
@@ -203,8 +204,12 @@ class ConvStack(nn.Module):
         res_block_in_norm: Literal['layer_norm', 'group_norm' , 'instance_norm', 'none'] = 'layer_norm',
         res_block_hidden_norm: Literal['layer_norm', 'group_norm' , 'instance_norm', 'none'] = 'group_norm',
         activation: Literal['relu', 'leaky_relu', 'silu', 'elu'] = 'relu',
+        fp32_output_projection: bool = False,
     ):
         super().__init__()
+        if not isinstance(fp32_output_projection, bool):
+            raise ValueError('fp32_output_projection must be a boolean')
+        self.fp32_output_projection = fp32_output_projection
         self.input_blocks = nn.ModuleList([
             nn.Conv2d(dim_in_, dim_res_block_, kernel_size=1, stride=1, padding=0) if dim_in_ is not None else nn.Identity() 
                 for dim_in_, dim_res_block_ in zip(dim_in if isinstance(dim_in, Sequence) else itertools.repeat(dim_in), dim_res_blocks)
@@ -232,6 +237,11 @@ class ConvStack(nn.Module):
                 for dim_out_, dim_res_block_ in zip(dim_out if isinstance(dim_out, Sequence) else itertools.repeat(dim_out), dim_res_blocks)
         ])
 
+        self.out_channels = tuple(
+            block.out_channels if isinstance(block, nn.Conv2d) else width
+            for block, width in zip(self.output_blocks, dim_res_blocks)
+        )
+
     def enable_gradient_checkpointing(self):
         for i in range(len(self.resamplers)):
             self.resamplers[i] = wrap_module_with_gradient_checkpointing(self.resamplers[i])
@@ -248,7 +258,24 @@ class ConvStack(nn.Module):
             elif feature is not None:
                 x = x + feature
             x = self.res_blocks[i](x)
-            out_features.append(self.output_blocks[i](x))
+            if self.fp32_output_projection:
+                # Keep surface/normal precision under AMP. Casting the parameters
+                # here also supports explicit model.bfloat16()/half() without
+                # mutating their storage or breaking their gradient connection.
+                with torch.autocast(device_type=x.device.type, enabled=False):
+                    projection = self.output_blocks[i]
+                    if isinstance(projection, nn.Conv2d):
+                        output = F.conv2d(
+                            x.float(), projection.weight.float(),
+                            None if projection.bias is None else projection.bias.float(),
+                            projection.stride, projection.padding,
+                            projection.dilation, projection.groups,
+                        )
+                    else:
+                        output = projection(x.float())
+            else:
+                output = self.output_blocks[i](x)
+            out_features.append(output)
             if i < len(self.res_blocks) - 1:
                 x = self.resamplers[i](x)
         return out_features

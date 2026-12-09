@@ -18,7 +18,9 @@ import torch.nn.init as init
 
 from .dn_components import prepare_for_cdn
 from .attention_mechanism import MSDeformAttn, MSDeformLineAttn
-from .linea_utils import weighting_function, distance2bbox, inverse_sigmoid, get_activation
+from .linea_utils import (
+    weighting_function, distance2bbox, inverse_sigmoid, get_activation, unproject_line_endpoints,
+)
 
 
 def _inverse_softplus(x: float) -> float:
@@ -46,14 +48,14 @@ def _get_clones(module, N, layer_share=False):
         return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
 
 
-class DeformableTransformerDecoderLayer(nn.Module):
-    def __init__(self, d_model=256, d_ffn=1024,
+class AttnTransformerDecoderLayer(nn.Module):
+    def __init__(self, attn, d_model=256, d_ffn=1024,
                  dropout=0.1, activation="relu",
                  n_levels=4, n_heads=8, n_points=4,
                  ):
         super().__init__()
         # cross attention
-        self.cross_attn = MSDeformLineAttn(d_model, n_levels, n_heads, n_points)
+        self.cross_attn = attn
         self.dropout1 = nn.Dropout(dropout)
         self.norm1 = nn.LayerNorm(d_model)
 
@@ -292,6 +294,7 @@ class TransformerDecoder(nn.Module):
         refline3d: Optional[Tensor] = None,
         # for memory
         spatial_shapes: Optional[Tensor] = None, # bs, num_levels, 2
+        return_query_features=False,
         ):
         """
         Input:
@@ -367,6 +370,8 @@ class TransformerDecoder(nn.Module):
                 scores = self.lqe_layers[layer_id](scores, pred_corners)
                 dec_out_logits.append(scores)
                 dec_out_bboxes.append(inter_ref_bbox)
+                if return_query_features:
+                    query_features = output.transpose(0, 1).detach()
                 if self.pred_3d:
                     dec_out_lines3d.append(pred_line3d)
 
@@ -385,7 +390,11 @@ class TransformerDecoder(nn.Module):
         if self.pred_3d:
             return torch.stack(dec_out_bboxes).permute(0, 2, 1, 3), torch.stack(dec_out_logits).permute(0, 2, 1, 3), torch.stack(dec_out_lines3d).permute(0, 2, 1, 3)
 
-        return torch.stack(dec_out_bboxes).permute(0, 2, 1, 3), torch.stack(dec_out_logits).permute(0, 2, 1, 3), 
+        lines = torch.stack(dec_out_bboxes).permute(0, 2, 1, 3)
+        scores = torch.stack(dec_out_logits).permute(0, 2, 1, 3)
+        if return_query_features:
+            return lines, scores, query_features
+        return lines, scores
 
 class LINEATransformer(nn.Module):
     def __init__(
@@ -421,8 +430,11 @@ class LINEATransformer(nn.Module):
         line3d_pred_strategy='direct',
         line3d_decoder_mode='independent',
         line3d_uv_depth_init_depth=7.0,
+        return_query_features=False,
         ):
         super().__init__()
+
+        self.return_query_features = return_query_features
 
         # init learnable queries
         self.tgt_embed = nn.Embedding(num_queries, d_model)
@@ -453,9 +465,12 @@ class LINEATransformer(nn.Module):
         # decoder parameters
         self.d_model = d_model
         self.n_heads = nhead
-        decoder_layer = DeformableTransformerDecoderLayer(d_model, dim_feedforward,
-                                                          dropout, activation,
-                                                          num_feature_levels, nhead, dec_n_points)
+        decoder_layer = AttnTransformerDecoderLayer(
+            attn=MSDeformLineAttn(d_model, num_feature_levels, nhead, dec_n_points),
+            d_model=d_model, d_ffn=dim_feedforward, dropout=dropout,
+            activation=activation, n_levels=num_feature_levels, n_heads=nhead,
+            n_points=dec_n_points,
+        )
         decoder_norm = nn.LayerNorm(d_model)
         self.decoder = TransformerDecoder(decoder_layer, num_decoder_layers, decoder_norm,
                                         d_model=d_model, query_dim=query_dim, 
@@ -514,30 +529,7 @@ class LINEATransformer(nn.Module):
         if targets is None:
             raise ValueError("line3d_pred_strategy='uv_depth' requires targets with camera_K and size.")
 
-        camera_k = torch.stack([t['camera_K'] for t in targets], dim=0).to(device=lines2d.device, dtype=lines2d.dtype)
-        image_sizes = torch.stack([t['size'] for t in targets], dim=0).to(device=lines2d.device, dtype=lines2d.dtype)
-
-        prefix_shape = lines2d.shape[:-3]
-        batch_size = lines2d.shape[-3]
-
-        scale = torch.stack(
-            [image_sizes[:, 1], image_sizes[:, 0], image_sizes[:, 1], image_sizes[:, 0]],
-            dim=-1,
-        )
-        scale = scale.view(*([1] * len(prefix_shape)), batch_size, 1, 4)
-        lines2d_pixels = lines2d * scale
-
-        uv = lines2d_pixels.view(*lines2d.shape[:-1], 2, 2)
-        uv_h = torch.cat([uv, torch.ones_like(uv[..., :1])], dim=-1).unsqueeze(-1)
-
-        camera_k_inv = torch.linalg.inv(camera_k).view(
-            *([1] * len(prefix_shape)), batch_size, 1, 1, 3, 3
-        )
-        rays = torch.matmul(camera_k_inv, uv_h).squeeze(-1)
-
-        depth = self._decode_line_depths(depth_params)
-        points = rays * depth.unsqueeze(-1)
-        return points.flatten(-2, -1)
+        return unproject_line_endpoints(lines2d, self._decode_line_depths(depth_params), targets)
 
     @staticmethod
     def _decode_line_depths(depth_params):
@@ -653,10 +645,13 @@ class LINEATransformer(nn.Module):
                 refline3d=refline3d_params.transpose(0, 1)
                 if (self.pred_3d and self.uses_refline3d) else None,
                 spatial_shapes=spatial_shapes,
-                tgt_mask=dn_attn_mask)
+                tgt_mask=dn_attn_mask,
+                return_query_features=self.return_query_features)
         
         if self.pred_3d:
             out_coords, out_class, out_lines3d_params = dec_out
+        elif self.return_query_features:
+            out_coords, out_class, query_features = dec_out
         else:
             out_coords, out_class = dec_out
 
@@ -731,6 +726,9 @@ class LINEATransformer(nn.Module):
                 if self.line3d_pred_strategy == 'uv_depth':
                     out['pred_line_depths'] = self._decode_line_depths(out_lines3d_params[0])
 
+        if self.return_query_features:
+            # The leading slots are denoising queries during training.
+            out['_line_query_features'] = query_features[:, -self.num_queries:]
         out['dn_meta'] = dn_meta
 
         return out
@@ -763,7 +761,7 @@ class LINEATransformer(nn.Module):
                 for a, b, c, d in zip(outputs_class, outputs_coord, outputs_corners, outputs_ref)]
 
 
-def build_decoder(args):
+def build_decoder(args, *, endpoint_depth=False):
     return LINEATransformer(
             feat_channels = args.feat_channels_decoder,
             feat_strides=args.feat_strides,
@@ -792,7 +790,8 @@ def build_decoder(args):
             dn_number=args.dn_number,
             dn_label_noise_ratio=args.dn_label_noise_ratio,
             dn_line_noise_scale=args.dn_line_noise_scale,
-            pred_3d = args.linea3d,
+            pred_3d=args.linea3d and not endpoint_depth,
+            return_query_features=endpoint_depth,
             line3d_pred_strategy=getattr(args, 'line3d_pred_strategy', 'direct'),
             line3d_decoder_mode=getattr(args, 'line3d_decoder_mode', 'independent'),
             line3d_uv_depth_init_depth=getattr(args, 'line3d_uv_depth_init_depth', 7.0),

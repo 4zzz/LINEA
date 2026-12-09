@@ -1,11 +1,9 @@
-from typing import List
-import torch
-import torch.distributed as dist
 from torch import nn
 
+from util.misc import sample_shared_int
 from .moge.model.mogev2bb import MoGeV2BB
 
-def build_mogev2_backbone(args):
+def build_mogev2_backbone(args, *, return_encoder_features=False):
 
     class Adapter(nn.Module):
         def __init__(self):
@@ -21,10 +19,18 @@ def build_mogev2_backbone(args):
                     or self.num_tokens_range[0] > self.num_tokens_range[1]):
                     raise ValueError('mogev2bb_num_tokens_range must be an inclusive positive integer (min, max) range')
             self.freeze_backbone = getattr(args, 'mogev2bb_freeze_backbone', False)
+            self.freeze_encoder = getattr(args, 'mogev2bb_freeze_encoder', False)
             moge_args = {
                 'pretrained_model_name_or_path': args.mogev2bb_base_model,
+                'use_heads': {
+                    'points_head': getattr(args, 'mogev2bb_use_points_head', False),
+                    'mask_head': getattr(args, 'mogev2bb_use_mask_head', False),
+                    'normal_head': getattr(args, 'mogev2bb_use_normal_head', False),
+                    'scale_head': getattr(args, 'mogev2bb_use_scale_head', False),
+                },
                 'model_kwargs': {
-                    'use_neck': args.mogev2bb_use_neck
+                    'use_neck': args.mogev2bb_use_neck,
+                    'fp32_output_projection': getattr(args, 'mogev2bb_fp32_output_projection', False),
                 }
             }
 
@@ -33,10 +39,18 @@ def build_mogev2_backbone(args):
                 moge_args['neck_config_override'] = neck_cfg
 
             self.backbone = MoGeV2BB.from_pretrained(**moge_args)
+            if return_encoder_features:
+                if not hasattr(self.backbone, 'points_head'):
+                    raise ValueError('The selected MoGe checkpoint must provide a points head')
+                self.encoder_channels = self.backbone.encoder.out_channels
+                self.neck_channels = self.backbone.neck.out_channels[::-1]
             if self.freeze_backbone:
                 self.backbone.requires_grad_(False)
                 self.backbone.eval()
-            elif getattr(args, 'mogev2bb_gradient_checkpointing', False):
+            elif self.freeze_encoder:
+                self.backbone.encoder.requires_grad_(False)
+                self.backbone.encoder.eval()
+            if not self.freeze_backbone and getattr(args, 'mogev2bb_gradient_checkpointing', False):
                 self.backbone.enable_gradient_checkpointing()
             # TODO: temporary workaround
             self.backbone.encoder.backbone.mask_token.requires_grad = False
@@ -45,18 +59,16 @@ def build_mogev2_backbone(args):
             super().train(mode)
             if self.freeze_backbone:
                 self.backbone.eval()
+            elif self.freeze_encoder:
+                self.backbone.encoder.eval()
             return self
 
-        def forward(self, images) -> List[torch.Tensor]:
+        def forward(self, images):
             num_tokens = self.num_tokens
             if self.training and self.num_tokens_range is not None:
-                count = torch.randint(self.num_tokens_range[0], self.num_tokens_range[1] + 1,
-                                      (), device=images.device)
-                if dist.is_available() and dist.is_initialized():
-                    # Keep compute budgets equal across DDP ranks despite different RNG seeds.
-                    dist.broadcast(count, src=0)
-                num_tokens = count.item()
-            features, _ = self.backbone(images, num_tokens=num_tokens)
-            return features
+                num_tokens = sample_shared_int(*self.num_tokens_range, device=images.device)
+            if return_encoder_features:
+                return self.backbone(images, num_tokens=num_tokens, return_encoder_features=True)
+            return self.backbone(images, num_tokens=num_tokens)
 
     return Adapter()

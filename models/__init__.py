@@ -5,4 +5,5 @@
 # ------------------------------------------------------------------------
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 from .linea import build_linea
+from .joint_depth_lines import build_joint_depth_lines_model
 

@@ -1,9 +1,10 @@
 import torch
 from torch import nn
 
-from .hgnetv2 import build_hgnetv2
+from ..hgnetv2.hgnetv2 import build_hgnetv2
 from .hybrid_encoder import build_feature_encoder
-from .decoder import build_decoder
+from .linea_head import LINEAPostProcess as PostProcess, build_head
+from .linea_utils import unproject_line_endpoints
 
 from ..registry import MODULE_BUILD_FUNCS
 
@@ -44,11 +45,15 @@ class LINEA(nn.Module):
                - "aux_outputs": Optional, only returned when auxilary losses are activated. It is a list of
                                 dictionnaries containing the two above keys for each decoder layer.
         """
-        features = self.backbone(samples)
-
-        features = self.encoder(features)
+        backbone_output = self.backbone(samples)
+        features = self.encoder(backbone_output['feat_maps'])
 
         out = self.decoder(features, targets)
+        if 'pred_line_depths' in out and 'pred_lines3d' not in out and targets is not None:
+            with torch.autocast(device_type=samples.device.type, enabled=False):
+                out['pred_lines3d'] = unproject_line_endpoints(
+                    out['pred_lines'].float(), out['pred_line_depths'].float(), targets,
+                )
 
         return out
 
@@ -60,63 +65,25 @@ class LINEA(nn.Module):
         return self
 
 
-class PostProcess(nn.Module):
-    """ This module converts the model's output into the format expected by the coco api"""
-    def __init__(self) -> None:
-        super().__init__()
-        self.deploy_mode = False
-
-    @torch.no_grad()
-    def forward(self, outputs, target_sizes, *, image_sizes=None, padded_sizes=None):
-        """ Perform the computation
-        Parameters:
-            outputs: raw outputs of the model
-            target_sizes: tensor of dimension [batch_size x 2] containing the size of each images of the batch
-                          For evaluation, this must be the original image size (before any data augmentation)
-                          For visualization, this should be the image size after data augment, but before padding
-            image_sizes: optional [batch_size x 2] unpadded input sizes in (width, height) order
-            padded_sizes: optional [batch_size x 2] model input sizes in (width, height) order
-                          Supply both when predictions are normalized to the padded canvas.
-        """
-        out_logits, out_line = outputs['pred_logits'], outputs['pred_lines']
-
-        scores = out_logits[..., 0].sigmoid()
-
-        if (image_sizes is None) != (padded_sizes is None):
-            raise ValueError("image_sizes and padded_sizes must be supplied together")
-        scale = target_sizes.to(device=out_line.device, dtype=out_line.dtype)
-        if image_sizes is not None:
-            image_sizes = image_sizes.to(device=out_line.device, dtype=out_line.dtype)
-            padded_sizes = padded_sizes.to(device=out_line.device, dtype=out_line.dtype)
-            scale = scale * (padded_sizes / image_sizes)
-
-        # Convert padded-canvas coordinates to pixels in the requested image.
-        lines = out_line * scale.repeat(1, 2).unsqueeze(1)
-
-        if self.deploy_mode:
-            return lines, scores
-
-        results = [{'lines': l, 'scores': s} for s, l in zip(scores, lines)]
-
-        return results
-
-    def deploy(self, ):
-        self.eval()
-        self.deploy_mode = True
-        return self
-
 @MODULE_BUILD_FUNCS.registe_with_name(module_name='LINEA')
 def build_linea(args):
-    num_classes = args.num_classes
-
+    use_legacy_decoder = getattr(args, 'linea3d', False) and not getattr(args, 'line_depth_attention', False)
+    if use_legacy_decoder and getattr(args, 'line_depth_parameterization', 'endpoints') != 'endpoints':
+        raise ValueError('Alternative line_depth_parameterization settings require line_depth_attention=True.')
+    if use_legacy_decoder and (getattr(args, 'slope_head', 'depth_shared') != 'depth_shared'
+                               or getattr(args, 'slope_features', 'depth') != 'depth'):
+        raise ValueError('Slope options require the one-shot depth head and midpoint_inverse_depth_slope.')
     if args.backbone == 'mogev2bb':
         from .mogev2_backbone import build_mogev2_backbone
         backbone = build_mogev2_backbone(args)
     else:
         backbone = build_hgnetv2(args)
-
     encoder = build_feature_encoder(args)
-    decoder = build_decoder(args)
+    if use_legacy_decoder:
+        from .decoder_old import build_decoder
+        decoder = build_decoder(args)
+    else:
+        decoder = build_head(args)
 
     model = LINEA(
         backbone,

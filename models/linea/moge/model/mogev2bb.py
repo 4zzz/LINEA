@@ -33,12 +33,21 @@ class MoGeV2BB(nn.Module):
         neck: Dict[str, Any],
         num_tokens_range: List[int] = [1200, 3600],
         use_neck: bool = False,
+        points_head: Dict[str, Any] = None,
+        mask_head: Dict[str, Any] = None,
+        normal_head: Dict[str, Any] = None,
+        scale_head: Dict[str, Any] = None,
+        remap_output: Literal['linear', 'sinh', 'exp', 'sinh_exp'] = 'linear',
+        fp32_output_projection: bool = False,
         **deprecated_kwargs
     ):
         super(MoGeV2BB, self).__init__()
         if deprecated_kwargs:
             warnings.warn(f"The following deprecated/invalid arguments are ignored: {deprecated_kwargs}")
 
+        if not isinstance(fp32_output_projection, bool):
+            raise ValueError('fp32_output_projection must be a boolean')
+        self.remap_output = remap_output
         self.num_tokens_range = num_tokens_range
         self.use_neck = use_neck
 
@@ -46,6 +55,19 @@ class MoGeV2BB(nn.Module):
         if use_neck:
             self.neck = ConvStack(**neck)
             self.neck_num_levels = len(self.neck.res_blocks)
+
+            if points_head is not None:
+                self.points_head = ConvStack(**points_head)
+                if fp32_output_projection:
+                    self.points_head.fp32_output_projection = True
+            if mask_head is not None:
+                self.mask_head = ConvStack(**mask_head)
+            if normal_head is not None:
+                self.normal_head = ConvStack(**normal_head)
+                if fp32_output_projection:
+                    self.normal_head.fp32_output_projection = True
+            if scale_head is not None:
+                self.scale_head = MLP(**scale_head)
         else:
             self.neck_num_levels = 1
 
@@ -70,6 +92,7 @@ class MoGeV2BB(nn.Module):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: Union[str, Path, IO[bytes]],
+        use_heads: Optional[Dict[str, bool]],
         model_kwargs: Optional[Dict[str, Any]] = None,
         neck_config_override: Optional[Dict[str, Any]] = None,
         **hf_kwargs
@@ -114,6 +137,11 @@ class MoGeV2BB(nn.Module):
             model_config['neck'] = copy.deepcopy(neck_config_override)
         if model_kwargs is not None:
             model_config.update(model_kwargs)
+
+        for head in ['points_head', 'mask_head', 'normal_head', 'scale_head']:
+            if use_heads[head] is False:
+                model_config[head] = None
+        
         model = cls(**model_config)
 
         model_state = model.state_dict()
@@ -162,7 +190,8 @@ class MoGeV2BB(nn.Module):
         self.encoder.init_weights()
 
     def enable_gradient_checkpointing(self):
-        self.encoder.enable_gradient_checkpointing()
+        if any(parameter.requires_grad for parameter in self.encoder.parameters()):
+            self.encoder.enable_gradient_checkpointing()
         if self.use_neck:
             self.neck.enable_gradient_checkpointing()
         for head in ['points_head', 'normal_head', 'mask_head']:
@@ -171,8 +200,24 @@ class MoGeV2BB(nn.Module):
 
     def enable_pytorch_native_sdpa(self):
         self.encoder.enable_pytorch_native_sdpa()
+
+    def _remap_points(self, points: torch.Tensor) -> torch.Tensor:
+        if self.remap_output == 'linear':
+            pass
+        elif self.remap_output =='sinh':
+            points = torch.sinh(points)
+        elif self.remap_output == 'exp':
+            xy, z = points.split([2, 1], dim=-1)
+            z = torch.exp(z)
+            points = torch.cat([xy * z, z], dim=-1)
+        elif self.remap_output =='sinh_exp':
+            xy, z = points.split([2, 1], dim=-1)
+            points = torch.cat([torch.sinh(xy), torch.exp(z)], dim=-1)
+        else:
+            raise ValueError(f"Invalid remap output type: {self.remap_output}")
+        return points
     
-    def forward(self, image, num_tokens: Union[int, torch.LongTensor]=1200) -> Tuple[List[torch.Tensor], torch.Tensor]:
+    def forward(self, image, num_tokens: Union[int, torch.LongTensor]=1200, *, return_encoder_features=False):
         batch_size, _, img_h, img_w = image.shape
         device, dtype = image.device, image.dtype
 
@@ -185,8 +230,14 @@ class MoGeV2BB(nn.Module):
 
         # Backbones encoding
         features, cls_token = self.encoder(image, base_h, base_w, return_class_token=True)
+
+        output = {'cls_token': cls_token}
+        if return_encoder_features:
+            output['encoder_features'] = features
+
         if self.use_neck is False:
-            return [features], cls_token
+            output['feat_maps'] = [features]
+            return output
 
         features = [features] + [None] * (self.neck_num_levels - 1)
 
@@ -202,4 +253,29 @@ class MoGeV2BB(nn.Module):
         # Shared neck
         features = self.neck(features)
 
-        return features[::-1], cls_token
+        # Heads decoding
+        points, normal, mask = (getattr(self, head)(features)[-1] if hasattr(self, head) else None for head in ['points_head', 'normal_head', 'mask_head'])
+        metric_scale = self.scale_head(cls_token) if hasattr(self, 'scale_head') else None
+        
+        # Resize
+        points, normal, mask = (F.interpolate(v, (img_h, img_w), mode='bilinear', align_corners=False, antialias=False) if v is not None else None for v in [points, normal, mask])
+
+        # Remap output
+        if points is not None:
+            points = points.permute(0, 2, 3, 1)
+            points = self._remap_points(points)     # slightly improves the performance in case of very large output values
+        if normal is not None:
+            normal = normal.permute(0, 2, 3, 1)
+            normal = F.normalize(normal, dim=-1)
+        if mask is not None:
+            mask = mask.squeeze(1).sigmoid()
+        if metric_scale is not None:
+            metric_scale = metric_scale.squeeze(1).exp()
+
+        output['feat_maps'] = features[::-1]
+        output['points'] = points
+        output['normal'] = normal
+        output['mask'] = mask
+        output['metric_scale'] = metric_scale
+
+        return output

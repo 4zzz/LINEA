@@ -560,6 +560,11 @@ def build_hybrid_encoder(args):
 
 def build_feature_encoder(args):
     mode = getattr(args, 'feature_encoder', 'hybrid')
+    if mode == 'line_feature':
+        from .endpoint_depth import LineFeatureNeck
+        if len(args.in_channels_encoder) != 1 or args.num_feature_levels != 3:
+            raise ValueError('LineFeatureNeck expects one input grid and produces three feature levels.')
+        return LineFeatureNeck(args.in_channels_encoder[0], getattr(args, 'line_neck_channels', 128), args.hidden_dim)
     if mode == 'hybrid':
         return build_hybrid_encoder(args)
     if mode == 'projection':
@@ -567,6 +572,6 @@ def build_feature_encoder(args):
     if mode == 'identity':
         return IdentityFeatureEncoder(args.in_channels_encoder, args.hidden_dim)
     raise ValueError(
-        "feature_encoder must be 'hybrid', 'projection', or 'identity', "
+        "feature_encoder must be 'hybrid', 'projection', 'identity', or 'line_feature', "
         f'got {mode!r}.'
     )

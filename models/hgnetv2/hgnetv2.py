@@ -572,7 +572,9 @@ class HGNetv2(nn.Module):
             x = stage(x)
             if idx in self.return_idx:
                 outs.append(x)
-        return outs
+        return {
+            'feat_maps': outs
+        }
 
 def build_hgnetv2(args):
     name = {

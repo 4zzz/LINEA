@@ -228,6 +228,14 @@ def is_dist_avail_and_initialized():
     return True
 
 
+def sample_shared_int(low, high, *, device):
+    """Sample uniformly from [low, high] with the same result on every rank."""
+    value = torch.randint(low, high + 1, (), device=device)
+    if is_dist_avail_and_initialized():
+        dist.broadcast(value, src=0)
+    return value.item()
+
+
 def get_world_size():
     if not is_dist_avail_and_initialized():
         return 1

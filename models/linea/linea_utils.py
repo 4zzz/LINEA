@@ -2,6 +2,31 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def unproject_line_endpoints(lines2d, depths, targets):
+    """Lift normalized image endpoints along calibrated rays using camera Z."""
+    camera_k = torch.stack([t['camera_K'] for t in targets], dim=0).to(device=lines2d.device, dtype=lines2d.dtype)
+    image_sizes = torch.stack([t['size'] for t in targets], dim=0).to(device=lines2d.device, dtype=lines2d.dtype)
+
+    prefix_shape = lines2d.shape[:-3]
+    batch_size = lines2d.shape[-3]
+
+    scale = torch.stack(
+        [image_sizes[:, 1], image_sizes[:, 0], image_sizes[:, 1], image_sizes[:, 0]],
+        dim=-1,
+    )
+    scale = scale.view(*([1] * len(prefix_shape)), batch_size, 1, 4)
+    lines2d_pixels = lines2d * scale
+
+    uv = lines2d_pixels.view(*lines2d.shape[:-1], 2, 2)
+    uv_h = torch.cat([uv, torch.ones_like(uv[..., :1])], dim=-1).unsqueeze(-1)
+
+    camera_k_inv = torch.linalg.inv(camera_k).view(
+        *([1] * len(prefix_shape)), batch_size, 1, 1, 3, 3
+    )
+    rays = torch.matmul(camera_k_inv, uv_h).squeeze(-1)
+    return (rays * depths.unsqueeze(-1)).flatten(-2, -1)
+
+
 def weighting_function(reg_max, up, reg_scale, deploy=False):
     """
     Generates the non-uniform Weighting Function W(n) for bounding box regression.

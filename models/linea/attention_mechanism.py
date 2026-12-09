@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn.init import xavier_uniform_, constant_
 
 import math
+import warnings
 
 def _is_power_of_2(n):
     if (not isinstance(n, int)) or (n < 0):
@@ -117,6 +118,8 @@ class MSDeformAttn(nn.Module):
         """
         N, Len_q, _ = query.shape
         N, Len_in, _ = input_flatten.shape
+        if isinstance(input_spatial_shapes, torch.Tensor):
+            input_spatial_shapes = input_spatial_shapes.tolist()
 
         value = self.value_proj(input_flatten)
         value = value.view(N, Len_in, self.n_heads, self.d_model // self.n_heads)
@@ -125,7 +128,7 @@ class MSDeformAttn(nn.Module):
         attention_weights = F.softmax(attention_weights, -1).view(N, Len_q, self.n_heads, self.n_levels, self.n_points)
         # N, Len_q, n_heads, n_levels, n_points, 2
         if reference_points.shape[-1] == 2:
-            offset_normalizer = torch.stack([input_spatial_shapes[..., 1], input_spatial_shapes[..., 0]], -1)
+            offset_normalizer = sampling_offsets.new_tensor([(w, h) for h, w in input_spatial_shapes])
             sampling_locations = reference_points[:, :, None, :, None, :] \
                                  + sampling_offsets / offset_normalizer[None, None, None, :, None, :]
         elif reference_points.shape[-1] == 4:
@@ -134,7 +137,12 @@ class MSDeformAttn(nn.Module):
         else:
             raise ValueError(
                 'Last dim of reference_points must be 2 or 4, but get {} instead.'.format(reference_points.shape[-1]))
-        output = ms_deform_attn_core_pytorch(value, input_spatial_shapes, sampling_locations, attention_weights)
+        split_sizes = [h * w for h, w in input_spatial_shapes]
+        level_values = value.permute(0, 2, 3, 1).flatten(0, 1).split(split_sizes, dim=-1)
+        output = ms_deform_attn_core_pytorchv2(
+            level_values, input_spatial_shapes, sampling_locations.flatten(3, 4),
+            attention_weights.flatten(3, 4), [self.n_points] * self.n_levels,
+        )
         output = self.output_proj(output)
         return output
 
