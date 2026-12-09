@@ -158,6 +158,28 @@ class H5AnnotationSource:
                 yield rel_annotation_path, load_annotation, f"{self.h5_path}!{image_name}"
 
 
+class ProjectedLineAnnotations:
+    """Look up supplemental H5 records by image path, independently of split order."""
+
+    def __init__(self, scenes, images_dir, filename, max_open):
+        from .lazy_annotations import AnnotationReader, _records
+
+        self.reader = AnnotationReader(max_open)
+        self.records = {}
+        for scene in scenes:
+            source = {'kind': 'h5', 'path': str(scene / filename)}
+            for name, row in _records(source):
+                image_path = str(scene / images_dir / name)
+                if image_path in self.records:
+                    raise ValueError(f'Duplicate projected annotation for {image_path}')
+                self.records[image_path] = source, row
+
+    def load(self, image_path):
+        if image_path not in self.records:
+            raise KeyError(f'Missing projected annotation for {image_path}')
+        return self.reader.load(*self.records[image_path])
+
+
 def build_args(parser, required=None):
     required_arg = {}
     if required is not None:
@@ -181,8 +203,14 @@ def build_args(parser, required=None):
     )
     parser.add_argument('--mono3d_single_scene_root', type=bool, default=False)
     parser.add_argument('--mono3d_preload_images', type=bool, default=False)
+    parser.add_argument('--mono3d_load_depth', action='store_true', default=False,
+                        help='Lazily load per-image MoGe depth/mask NPZ targets before augmentation.')
+    parser.add_argument('--mono3d_scene_depth_dir', type=str, default='depth',
+                        help='Depth directory relative to each scene; may be a symlink.')
     parser.add_argument('--mono3d_scene_images_dir', type=str, default=DEFAULT_SCENE_IMAGES_DIR)
     parser.add_argument('--mono3d_scene_annotations_dir', type=str, default=DEFAULT_SCENE_ANNOTATIONS_DIR)
+    parser.add_argument('--mono3d_train_projected_annotations_file', type=str, default=None,
+                        help='Per-scene H5 containing additional from_projected_limap_tracks for training images.')
     parser.add_argument(
         '--mono3d_scene_annotations_file', type=str, default=DEFAULT_SCENE_ANNOTATIONS_FILE,
         help='Scene annotation ZIP or H5 file; a missing ZIP also tries the same stem with .h5 or .hdf5.',
@@ -240,6 +268,9 @@ class Monolines3D(torch.utils.data.Dataset):
         index_workers=0,
         lazy_max_open_files=8,
         index_require_cache=False,
+        load_depth=False,
+        scene_depth_dir='depth',
+        train_projected_annotations_file=None,
     ):
         self.split = split
         self.train2d = train2d
@@ -249,6 +280,10 @@ class Monolines3D(torch.utils.data.Dataset):
         self.preload = preload
         self.transforms = transforms
         self.lazy_annotations = lazy_annotations
+        self.load_depth = load_depth
+        self.scene_depth_dir = Path(scene_depth_dir)
+        if self.scene_depth_dir.is_absolute() or '..' in self.scene_depth_dir.parts or not self.scene_depth_dir.parts:
+            raise ValueError('scene_depth_dir must be a path relative to each scene')
         if invalid_line_filter not in {'none', 'lines', 'samples'}:
             raise ValueError(
                 "invalid_line_filter must be one of 'none', 'lines', or 'samples', "
@@ -309,6 +344,11 @@ class Monolines3D(torch.utils.data.Dataset):
         }
         self.used_data = []
         self.entries = []
+        self.projected_annotations_file = train_projected_annotations_file if split == 'train' else None
+        self.projected_annotations = None
+        if self.projected_annotations_file is not None:
+            self.projected_annotations = ProjectedLineAnnotations(
+                self.scenes, self.scene_images_dir, self.projected_annotations_file, lazy_max_open_files)
 
         # Optional: set args.mono3d_strict = True if you want missing files to crash
         self.strict = strict
@@ -371,6 +411,8 @@ class Monolines3D(torch.utils.data.Dataset):
             }
 
             scene_image_counter = -1
+            if self.projected_annotations is not None:
+                scene_info['projected_annotations'] = str(scene_root / self.projected_annotations_file)
             for rel_annotation_path, load_annotation, debug_annotation_path in annotation_source.iter_annotations():
                 scene_image_counter += 1
                 #rel_annotation_path = annotation_json_path.relative_to(annotations_dir)
@@ -414,7 +456,7 @@ class Monolines3D(torch.utils.data.Dataset):
 
                 # This path should be directly loadable by cv2/PIL/etc.
                 # resolve() is nice here because it also resolves images_dir symlink.
-                loadable_image_path = image_path.resolve()
+                loadable_image_path = image_path #image_path.resolve()
 
                 try:
                     # Read only the header; target pixels must match the image
@@ -439,6 +481,9 @@ class Monolines3D(torch.utils.data.Dataset):
                     "image_size": image_size,
                     "scene_metres_per_unit": self.scene_scale_metadata[str(scene_root)]["metres_per_unit"],
                 }
+                if self.load_depth:
+                    from .depth import depth_file
+                    entry['depth_path'] = str(depth_file(scene_root, self.scene_depth_dir, rel_image_path))
 
                 try:
                     lines2d, lines3d, filtering, trimming = self.resolve_target_lines(annotation, pixel_scale)
@@ -503,6 +548,8 @@ class Monolines3D(torch.utils.data.Dataset):
                         self._problem(msg)
                         continue
 
+                if self.projected_annotations is not None:
+                    self._append_projected_targets(entry)
                 self.entries.append(entry)
                 sample_id_counter += 1
 
@@ -740,11 +787,14 @@ class Monolines3D(torch.utils.data.Dataset):
         self,
         annotation,
         pixel_scale=None,
+        *,
+        line_group='from_limap_tracks',
+        line2d_key='line2d',
     ) -> Tuple[npt.NDArray[any], npt.NDArray[any], npt.NDArray[any], dict, dict] | None:
         camera_K = self.resolve_target_camera(annotation, pixel_scale)
 
-        if 'from_limap_tracks' in annotation['lines']:
-            lines = annotation['lines']['from_limap_tracks']
+        if line_group in annotation['lines']:
+            lines = annotation['lines'][line_group]
             lines2d = []
             lines3d = []
             skipped_lines = []
@@ -755,7 +805,7 @@ class Monolines3D(torch.utils.data.Dataset):
                 "untrimmable": 0,
             }
             for line_index, line in enumerate(lines):
-                line2d = np.asarray(line['line2d'], dtype=np.float32)
+                line2d = np.asarray(line[line2d_key], dtype=np.float32)
                 line3d = np.asarray(line['camera']['track3d_trimmed'], dtype=np.float32)
                 if pixel_scale is not None and line2d.shape == (2, 2):
                     line2d = line2d * pixel_scale
@@ -828,7 +878,17 @@ class Monolines3D(torch.utils.data.Dataset):
                 filtering,
                 trimming,
             )
-        raise Exception('Didnt find usable lines type')
+        raise KeyError(f'Missing annotation line group {line_group!r}')
+
+    def _append_projected_targets(self, entry):
+        annotation = self.projected_annotations.load(entry['image_path'])
+        scale = self._annotation_to_image_scale(annotation, entry['image_size'])
+        # The projected track covers the trimmed portion of the 2D detection.
+        xy, xyz, filtering, _ = self.resolve_target_lines(
+            annotation, scale, line_group='from_projected_limap_tracks', line2d_key='line2d_trimmed')
+        if not filtering['sample_skipped'] and len(xy):
+            entry['target_lines2d'] = np.concatenate((entry['target_lines2d'], xy))
+            entry['target_lines3d'] = np.concatenate((entry['target_lines3d'], xyz))
 
     def __len__(self):
         return len(self.entries)
@@ -890,6 +950,10 @@ class Monolines3D(torch.utils.data.Dataset):
 
         target['image_path'] = entry['image_path']
 
+        if self.load_depth:
+            from .depth import load_depth_target
+            target.update(load_depth_target(entry['depth_path'], img.size, entry.get('camera_K')))
+
         if crop_request is not None:
             img, target = resize_crop_sample(
                 img, target, crop_request, crop_request.max_upscale,
@@ -907,6 +971,10 @@ class Monolines3D(torch.utils.data.Dataset):
         entry = reference.copy()
         source = self._annotation_sources[entry['annotation_source']]
         entry['scene_metres_per_unit'] = self.scene_scale_metadata[source['scene_root']]['metres_per_unit']
+        if self.load_depth:
+            from .depth import depth_file
+            relative_image = Path(entry['image_path']).relative_to(source['images_dir'])
+            entry['depth_path'] = str(depth_file(source['scene_root'], self.scene_depth_dir, relative_image))
         try:
             annotation = self._annotation_reader.load(source, entry['annotation_record'])
             pixel_scale = self._annotation_to_image_scale(annotation, entry['image_size'])
@@ -925,6 +993,8 @@ class Monolines3D(torch.utils.data.Dataset):
             entry['camera_K'] = self.resolve_target_camera(annotation, pixel_scale)
         except Exception as error:
             self._problem(f"Could not resolve target camera for {entry['image_path']} ({error})")
+        if self.projected_annotations is not None:
+            self._append_projected_targets(entry)
         return entry
 
     def find_scene_roots(self, dataset_root: str | Path) -> list[Path]:
@@ -1037,6 +1107,7 @@ def build_mono3d_from_args(image_set, args, experiment_dir=None):
         "scene_images_dir": getattr(args, 'mono3d_scene_images_dir', DEFAULT_SCENE_IMAGES_DIR),
         "scene_annotations_dir": getattr(args, 'mono3d_scene_annotations_dir', DEFAULT_SCENE_ANNOTATIONS_DIR),
         "scene_annotations_file": getattr(args, 'mono3d_scene_annotations_file', DEFAULT_SCENE_ANNOTATIONS_FILE),
+        "train_projected_annotations_file": getattr(args, 'mono3d_train_projected_annotations_file', None),
         "split": image_set,
         "validation_samples": getattr(args, 'mono3d_validation_samples', None),
         "validation_samples_file": getattr(args, 'mono3d_validation_samples_file', None),
@@ -1044,6 +1115,8 @@ def build_mono3d_from_args(image_set, args, experiment_dir=None):
         "use_image_normalized_target_line_coords": args.mono3d_use_image_normalized_target_line_coords,
         "normalize_3d_line_space": args.mono3d_normalize_3d_line_space,
         "preload": args.mono3d_preload_images,
+        "load_depth": getattr(args, 'mono3d_load_depth', False),
+        "scene_depth_dir": getattr(args, 'mono3d_scene_depth_dir', 'depth'),
         "lazy_annotations": getattr(args, 'mono3d_lazy_annotations', False),
         "index_cache_dir": getattr(args, 'mono3d_index_cache_dir', None),
         "index_workers": getattr(args, 'mono3d_index_workers', 0),

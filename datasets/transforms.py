@@ -12,6 +12,8 @@ import numbers
 
 import numpy as np
 
+from .depth import DEPTH_FIELDS, resize_depth_target
+
 
 def _endpoint_swap_mask(lines):
     return torch.logical_or(
@@ -67,6 +69,12 @@ def crop(image, target, region):
 
     # should we do something wrt the original size?
     target["size"] = torch.tensor([h, w])
+
+    for field in DEPTH_FIELDS:
+        if field in target:
+            target[field] = F.crop(target[field], i, j, h, w)
+    if 'image_size_before_padding' in target:
+        target['image_size_before_padding'] = target['size'].clone()
 
     if "camera_K" in target:
         camera_k = target["camera_K"].clone()
@@ -149,6 +157,9 @@ def hflip(image, target):
     w, h = image.size
 
     target = target.copy()
+    for field in DEPTH_FIELDS:
+        if field in target:
+            target[field] = F.hflip(target[field])
     if "lines" in target:
         lines = target["lines"]   
         lines = lines[:, [2, 3, 0, 1]] * torch.as_tensor([-1, 1, -1, 1]) + torch.as_tensor([w - 1, 0, w - 1, 0])
@@ -157,8 +168,8 @@ def hflip(image, target):
             target["lines3d"] = target["lines3d"].view(-1, 2, 3)[:, [1, 0], :].reshape(-1, 6)
     if "camera_K" in target:
         camera_k = target["camera_K"].clone()
-        camera_k[0, 0] = -camera_k[0, 0]
-        camera_k[0, 2] = w - 1 - camera_k[0, 2]
+        camera_k[0] *= -1
+        camera_k[0, 2] += w - 1
         target["camera_K"] = camera_k
 
     if 'lmap' in target:
@@ -176,6 +187,9 @@ def vflip(image, target):
     w, h = image.size
 
     target = target.copy()
+    for field in DEPTH_FIELDS:
+        if field in target:
+            target[field] = F.vflip(target[field])
 
     if "lines" in target:
         lines = target["lines"]
@@ -191,8 +205,8 @@ def vflip(image, target):
             target["lines3d"] = lines3d.reshape(-1, 6)
     if "camera_K" in target:
         camera_k = target["camera_K"].clone()
-        camera_k[1, 1] = -camera_k[1, 1]
-        camera_k[1, 2] = h - 1 - camera_k[1, 2]
+        camera_k[1] *= -1
+        camera_k[1, 2] += h - 1
         target["camera_K"] = camera_k
 
     if 'lmap' in target:
@@ -243,16 +257,15 @@ def resize(image, target, size, max_size=None):
     ratio_width, ratio_height = ratios
 
     target = target.copy()
+    resize_depth_target(target, size)
     if "lines" in target:
         lines = target["lines"]
         scaled_lines = lines * torch.as_tensor([ratio_width, ratio_height, ratio_width, ratio_height])
         target["lines"] = scaled_lines
     if "camera_K" in target:
         camera_k = target["camera_K"].clone()
-        camera_k[0, 0] *= ratio_width
-        camera_k[0, 2] *= ratio_width
-        camera_k[1, 1] *= ratio_height
-        camera_k[1, 2] *= ratio_height
+        camera_k[0] *= ratio_width
+        camera_k[1] *= ratio_height
         target["camera_K"] = camera_k
 
     if 'lmap' in target:
@@ -264,6 +277,8 @@ def resize(image, target, size, max_size=None):
 
     h, w = size
     target["size"] = torch.tensor([h, w])
+    if 'image_size_before_padding' in target:
+        target['image_size_before_padding'] = target['size'].clone()
     return rescaled_image, target
 
 
@@ -277,6 +292,9 @@ def pad(image, target, padding):
     target["size"] = torch.tensor(padded_image.size[::-1])
     if "masks" in target:
         target['masks'] = torch.nn.functional.pad(target['masks'], (0, padding[0], 0, padding[1]))
+    for field in DEPTH_FIELDS:
+        if field in target:
+            target[field] = torch.nn.functional.pad(target[field], (0, padding[0], 0, padding[1]))
     return padded_image, target
 
 def rotation(image, target, rotation_type):
@@ -290,13 +308,17 @@ def rotation(image, target, rotation_type):
     """
     rotation = {0: 0, 1: 90, 2: -90}
     w, h = image.size
-    rotated_image = F.rotate(image, rotation[rotation_type])
+    rotated_image = F.rotate(image, rotation[rotation_type], expand=True)
 
     target = target.copy()
 
     if rotation_type == 0:
         target["size"] = torch.tensor([h, w])
         return rotated_image, target
+
+    for field in DEPTH_FIELDS:
+        if field in target:
+            target[field] = torch.rot90(target[field], 1 if rotation_type == 1 else -1, (-2, -1))
 
     if rotation_type == 1:
         if "lines" in target:
@@ -330,6 +352,8 @@ def rotation(image, target, rotation_type):
         target['lmap'] = rotated_lmap
 
     target["size"] = torch.tensor([w, h])
+    if 'image_size_before_padding' in target:
+        target['image_size_before_padding'] = target['size'].clone()
 
     return rotated_image, target
 

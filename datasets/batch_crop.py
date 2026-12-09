@@ -9,6 +9,7 @@ import torch
 from torch.utils.data import Sampler
 
 from .transforms import _clip_lines3d_to_projected_lines
+from .depth import DEPTH_FIELDS, resize_depth_target
 
 
 def camera_crop_center(image_size, camera_k=None):
@@ -162,7 +163,7 @@ class ResizeCropBatchSampler(Sampler):
 def resize_crop_sample(image, target, request, max_upscale, normalization=None):
     """Centre on the principal point and transform paired pixel/camera geometry.
 
-    Integer crop offsets preserve the existing RGB sampling convention;
+    Integer crop offsets preserve the existing RGB/depth sampling convention;
     the resulting principal point is within half a pixel of the canvas centre.
     CropSample.seed is retained for replay compatibility, not crop translation.
     """
@@ -181,6 +182,10 @@ def resize_crop_sample(image, target, request, max_upscale, normalization=None):
     image = image.resize((resized_w, resized_h), Image.Resampling.BILINEAR)
     image = image.crop((left, top, left + width, top + height))
     target = target.copy()
+    resize_depth_target(target, (resized_h, resized_w))
+    for field in DEPTH_FIELDS:
+        if field in target:
+            target[field] = target[field][top:top + height, left:left + width]
     if 'camera_K' in target:
         affine = target['camera_K'].new_tensor([[sx, 0, -left], [0, sy, -top], [0, 0, 1]])
         target['camera_K'] = affine @ target['camera_K']

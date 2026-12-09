@@ -375,6 +375,9 @@ def initialize_lazy_dataset(dataset, root, cache_dir, workers, max_open, require
                           'lazy_annotations': True, 'used_images_count': counts.get(i, 0),
                           'annotation_index': str(path), 'target_details': 'resolved on access'}
                          for i, source in enumerate(sources)]
+    if dataset.projected_annotations_file is not None:
+        for scene in dataset.used_data:
+            scene['projected_annotations'] = str(Path(scene['scene_root']) / dataset.projected_annotations_file)
     if experiment_dir is not None and Path(experiment_dir).is_dir():
         # Only rank zero publishes shared experiment metadata.
         if int(os.environ.get('RANK', '0')) == 0:

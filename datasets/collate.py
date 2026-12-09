@@ -3,6 +3,8 @@ import torch.nn.functional as F
 from torchvision.transforms.functional import resize
 import random
 
+from .depth import resize_depth_target
+
 # This only for printing
 RED, GREEN, RESET = "\033[91m", "\033[92m", "\033[0m"
 
@@ -70,14 +72,13 @@ class BatchImageCollateFunction(BaseCollateFunction):
         if self.scales is not None: # and self.epoch < self.stop_epoch:
             sz = random.choice(self.scales)
             original_sizes = [image.shape[-2:] for image in images]
-            images = resize(torch.cat([img[None] for img in images], dim=0), [sz, sz])
+            images = torch.stack([resize(image, [sz, sz]) for image in images])
             for target, (original_h, original_w) in zip(targets, original_sizes):
+                resize_depth_target(target, (sz, sz))
                 if "camera_K" in target:
                     camera_k = target["camera_K"].clone()
-                    camera_k[0, 0] *= sz / original_w
-                    camera_k[0, 2] *= sz / original_w
-                    camera_k[1, 1] *= sz / original_h
-                    camera_k[1, 2] *= sz / original_h
+                    camera_k[0] *= sz / original_w
+                    camera_k[1] *= sz / original_h
                     target["camera_K"] = camera_k
                 target["size"] = torch.tensor([sz, sz])
                 target["image_size_before_padding"] = torch.tensor([sz, sz])
