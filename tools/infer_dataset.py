@@ -169,7 +169,12 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
         weight_dict={},
         focal_alpha=model_args.focal_alpha, 
         losses=[], 
-        line3d_alignment=getattr(model_args, 'line3d_alignment', 'xyz_shift'),
+        line3d_alignment=getattr(model_args, 'line3d_alignment',
+                                 'scale_only' if getattr(model_args, 'modelname', None) == 'JointDepthLines'
+                                 else 'xyz_shift'),
+        joint_line_point_alignment=getattr(model_args, 'joint_line_point_alignment', False),
+        joint_line_point_weights=getattr(model_args, 'joint_line_point_weights', (1., 1.)),
+        joint_line_point_align_resolution=getattr(model_args, 'joint_line_point_align_resolution', 64),
         line3d_loss_type=getattr(model_args, 'line3d_loss_type', 'l1'),
         line3d_smooth_l1_beta=getattr(model_args, 'line3d_smooth_l1_beta', 1.0),
         line3d_z_loss_type=getattr(model_args, 'line3d_z_loss_type', 'l1'),
@@ -201,8 +206,18 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
             matching_costs = matcher.compute_costs(raw_outputs, targets)
             indices = matcher.match_from_costs(matching_costs)
 
+            alignment_indices = []
+            validity = raw_outputs.get('pred_lines3d_valid')
+            for b, (src, tgt) in enumerate(indices):
+                if 'lines3d' not in targets[b]:
+                    alignment_indices.append((src[:0], tgt[:0]))
+                elif validity is not None:
+                    keep = validity[b, src].to(src.device)
+                    alignment_indices.append((src[keep], tgt[keep]))
+                else:
+                    alignment_indices.append((src, tgt))
             alignments = criterion.loss_lines3d(
-                raw_outputs, targets, indices,
+                raw_outputs, targets, alignment_indices,
                 num_boxes=0, return_alignments=True,
             ) if 'pred_lines3d' in raw_outputs else None
 
@@ -214,7 +229,7 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
                     matching_costs, indices, alignments,
                     checkpoint=args.checkpoint, device=str(device),
                     dataset_name=model_args.dataset_name,
-                    line3d_alignment=getattr(model_args, 'line3d_alignment', 'xyz_shift'),
+                    line3d_alignment=criterion.line3d_alignment,
                     base_name_fn=base_name_fn, pred_threshold=args.pred_threshold,
                     simple_json=args.simple_json, glb_model=args.glb_model,
                     lines_2d_png=args.lines_2d_png, prediction_record=args.prediction_record,

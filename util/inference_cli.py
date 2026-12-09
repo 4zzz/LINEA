@@ -52,7 +52,7 @@ def add_output_args(parser, *, aliases=None):
 
     add_output_argument(
         parser, "--simple-json", action="store_true",
-        help="Save predicted lines in simplified json"
+        help="Save predicted lines and available camera-space depth in simplified JSON"
     )
     
     prediction_record_group = parser.add_mutually_exclusive_group()
@@ -60,7 +60,7 @@ def add_output_args(parser, *, aliases=None):
         prediction_record_group,
         "--prediction-record",
         action="store_true",
-        help="Save per sample prediction record",
+        help="Save a per-sample prediction record, including available camera-space depth",
     )
     add_output_argument(
         prediction_record_group,

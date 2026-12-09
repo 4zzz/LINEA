@@ -386,9 +386,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     inference_model, model_args, model_meta = create_eval_model_from_checkpoint(
         checkpoint_path, raw_outputs=True, model_args_overrides=args.model_args_overrides,
     )
-    if args.glb_model and not model_args.linea3d:
+    joint_depth_lines = getattr(model_args, 'modelname', None) == 'JointDepthLines'
+    if args.glb_model and not (model_args.linea3d or joint_depth_lines):
         raise ImageInferenceError('--glb-model requires a LINEA3D checkpoint.')
-    needs_camera_k = model_meta['needs_camera_k']
+    needs_camera_k = model_meta['needs_camera_k'] or (args.glb_model and joint_depth_lines)
     camera_ks = []
     camera_metadata = []
     for path in image_paths:
@@ -413,7 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         camera_metadata.append(metadata)
     if needs_camera_k and any(camera_k is None for camera_k in camera_ks):
         raise ImageInferenceError(
-            "This uv_depth checkpoint requires camera intrinsics. Supply --camera-k "
+            "This 3D prediction requires camera intrinsics. Supply --camera-k "
             "fx fy cx cy (or 9 matrix values), --camera-k-json, or "
             "--camera-k-from-exif when usable EXIF metadata is available."
         )

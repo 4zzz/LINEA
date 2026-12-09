@@ -3,7 +3,8 @@ from pathlib import Path
 
 import torch
 
-from util.simple_prediction import save_simple_prediction
+from util.simple_prediction import filtered_lifted_predictions, save_simple_prediction
+from util.depth_prediction import build_depth_prediction
 from util.line_model_export import save_line_model_glb
 from util.git_utils import git_output, git_repository_root
 from util.prediction_record import (
@@ -37,13 +38,14 @@ def build_prediction_file_meta(args, model_args, model_meta, repository_root, *,
     codebase = {'commit': git_output(['git', 'rev-parse', 'HEAD'], root)}
     if args.prediction_record_include_codebase_diff:
         codebase['diff'] = git_output(['git', 'diff', 'HEAD'], root)
+    depth_lines = getattr(model_args, 'modelname', None) == 'JointDepthLines'
     return {
         'codebase': codebase,
         'export': {
             'created_at_utc': utc_timestamp(),
             'weights_path': str(Path(args.checkpoint).resolve()),
             'split': getattr(args, 'split', 'images'),
-            'fit_affine': has_ground_truth and bool(getattr(model_args, 'linea3d', False)),
+            'fit_affine': has_ground_truth and (bool(getattr(model_args, 'linea3d', False)) or depth_lines),
             'save_matching': args.prediction_record_save_matching or args.prediction_record_save_full_matching_cost_matrix,
             'matching_top_k': args.prediction_record_matching_top_k,
             'save_full_matching_cost_matrix': args.prediction_record_save_full_matching_cost_matrix,
@@ -52,7 +54,13 @@ def build_prediction_file_meta(args, model_args, model_meta, repository_root, *,
             'overwrite': True, 'prediction_files': args.prediction_record,
             'single_prediction_file': None if single_path is None else str(single_path),
             'glb_models': args.glb_model, 'model_add_ground_truth': has_ground_truth and args.glb_model,
-            'line3d_alignment': getattr(model_args, 'line3d_alignment', None),
+            'line3d_alignment': ('scale_only' if getattr(model_args, 'joint_line_point_alignment', False)
+                                 else getattr(model_args, 'line3d_alignment', 'scale_only' if depth_lines else None)),
+            **({'line3d_lift_method': getattr(model_args, 'line3d_lift_method', 'endpoints')} if depth_lines else {}),
+            **({'line3d_lift_max_free_space_fraction': model_args.line3d_lift_max_free_space_fraction}
+               if getattr(model_args, 'line3d_lift_max_free_space_fraction', None) is not None else {}),
+            **({'joint_line_point_alignment': True}
+               if getattr(model_args, 'joint_line_point_alignment', False) else {}),
             'dataset_args_overrides': getattr(args, 'dataset_args_overrides', {}),
             'pred_threshold': args.pred_threshold,
             'save_exact_sample': args.prediction_record_save_exact_sample,
@@ -64,11 +72,36 @@ def build_prediction_file_meta(args, model_args, model_meta, repository_root, *,
 def build_prediction_record(
     *, raw_outputs, lines2d, scores, target, batch_index, sample_index,
     split, checkpoint, device, sample=None, matching=None,
-    lines3d=None, lines3d_fitted=None, line_depths=None, record_meta=None,
+    lines3d=None, lines3d_fitted=None, line_depths=None, record_meta=None, alignment=None,
+    lines3d_valid=None, lifted_predictions=None,
 ):
     """Build a record from one sample's already-filtered lines and scores."""
     output = sample_raw_outputs(raw_outputs, batch_index)
     prediction = build_record_predictions(lines2d, scores, lines3d, lines3d_fitted, line_depths)
+    for key, values in (lifted_predictions or {}).items():
+        if key.endswith(('_valid', '_fraction')):
+            prediction[key] = values
+        else:
+            field = 'depths' if key == 'line_depths_lifted' else 'endpoints'
+            prediction[key] = [{field: value, 'score': score} for value, score in zip(values, scores)]
+    if lines3d_valid is not None:
+        prediction['lines3d_valid'] = lines3d_valid
+    if 'lift_free_space_fraction' in prediction:
+        # Explorer renders individual line entries. Keep a link to the original
+        # scored 2D entry when removing a rejected lift from a display layer.
+        layer_masks = {
+            'lines3d': lines3d_valid, 'lines3d_fitted': lines3d_valid,
+            'line_depths': lines3d_valid,
+            'lines3d_lifted': prediction.get('lines3d_lifted_valid'),
+            'line_depths_lifted': prediction.get('lines3d_lifted_valid'),
+            'lines3d_endpoints': prediction.get('lift_endpoints_valid'),
+            'lines3d_lifted_endpoints': prediction.get('lift_endpoints_valid'),
+        }
+        for key, mask in layer_masks.items():
+            if mask is not None and key in prediction:
+                prediction[key] = [dict(entry, line2d_index=i) for i, (entry, keep)
+                                   in enumerate(zip(prediction[key], mask.tolist())) if keep]
+    prediction.update(build_depth_prediction(raw_outputs, batch_index, target, alignment))
     meta = {
         'dataset': {
             'split': split, 'index': sample_index, 'image_path': target.get('image_path'),
@@ -192,9 +225,9 @@ def build_matching_record(
         int(target_index): pair_index
         for pair_index, target_index in enumerate(tgt_indices.tolist())
     }
-    for pair_index, (prediction_index, target_index) in enumerate(
-        zip(src_indices.tolist(), tgt_indices.tolist())
-    ):
+    aligned_index = 0
+    valid_3d = raw_outputs.get('pred_lines3d_valid')
+    for prediction_index, target_index in zip(src_indices.tolist(), tgt_indices.tolist()):
         ranking = torch.argsort(costs['total'][:, target_index])
         rank = int(torch.nonzero(ranking == prediction_index, as_tuple=False)[0, 0]) + 1
         target_class = int(target['labels'][target_index])
@@ -213,12 +246,15 @@ def build_matching_record(
             'target_line2d_pixels': target_lines2d_pixels[target_index],
             'cost': _cost_values(costs, prediction_index, target_index),
         }
-        if 'pred_lines3d' in raw_outputs and 'lines3d' in target:
+        has_depth = valid_3d is None or bool(valid_3d[batch_index, prediction_index])
+        if valid_3d is not None:
+            pair['prediction_line3d_valid'] = has_depth
+        if 'pred_lines3d' in raw_outputs and 'lines3d' in target and has_depth:
             pair['prediction_line3d'] = raw_outputs['pred_lines3d'][batch_index, prediction_index]
             pair['target_line3d'] = target['lines3d'][target_index]
-        if alignment_info is not None:
+        if alignment_info is not None and has_depth:
             if 'fitted_matched_lines3d' in alignment_info:
-                pair['prediction_line3d_aligned'] = alignment_info['fitted_matched_lines3d'][pair_index]
+                pair['prediction_line3d_aligned'] = alignment_info['fitted_matched_lines3d'][aligned_index]
             elif 'prediction_line3d' in pair:
                 pair['prediction_line3d_aligned'] = (
                     alignment_info['scale'].reshape(()) * pair['prediction_line3d'].reshape(2, 3)
@@ -226,14 +262,15 @@ def build_matching_record(
                 ).reshape(-1)
             if 'initial_use_swapped' in alignment_info:
                 pair['endpoint_orientation_for_alignment'] = (
-                    'swapped' if bool(alignment_info['initial_use_swapped'][pair_index]) else 'direct'
+                    'swapped' if bool(alignment_info['initial_use_swapped'][aligned_index]) else 'direct'
                 )
             if 'final_use_swapped' in alignment_info:
                 pair['endpoint_orientation_after_refit'] = (
-                    'swapped' if bool(alignment_info['final_use_swapped'][pair_index]) else 'direct'
+                    'swapped' if bool(alignment_info['final_use_swapped'][aligned_index]) else 'direct'
                 )
             if 'aligned_error' in alignment_info:
-                pair['aligned_line3d_error'] = alignment_info['aligned_error'][pair_index]
+                pair['aligned_line3d_error'] = alignment_info['aligned_error'][aligned_index]
+            aligned_index += 1
         pairs.append(pair)
 
     alternatives = []
@@ -280,7 +317,7 @@ def build_matching_record(
             'mode': alignment_info['mode'],
             'scale': alignment_info['scale'],
             'shift': alignment_info['shift'],
-            'num_matched_lines': len(src_indices),
+            'num_matched_lines': aligned_index,
         }
     if include_full_matrix:
         record['full_cost_matrix'] = costs
@@ -360,6 +397,10 @@ def create_inference_files(
     keep = sample_scores > pred_threshold
     lines2d = lines[batch_idx][keep]
     lines3d = raw_outputs["pred_lines3d"][batch_idx][keep] if 'pred_lines3d' in raw_outputs else None
+    valid = raw_outputs.get('pred_lines3d_valid')
+    valid = valid[batch_idx][keep] if valid is not None else None
+    if line_depths is None:
+        line_depths = raw_outputs.get('pred_line_depths')
     sample_line_depths = line_depths[batch_idx][keep] if line_depths is not None else None
     alignment = alignments[batch_idx] if alignments is not None else None
     lines3d_fitted = None
@@ -368,9 +409,12 @@ def create_inference_files(
             alignment['scale'].reshape(1, 1, 1) * lines3d.reshape(-1, 2, 3)
             + alignment['shift'].reshape(1, 1, 3)
         ).reshape_as(lines3d)
+        if valid is not None:
+            lines3d_fitted = lines3d_fitted.masked_fill(~valid[:, None], 0)
     scores = sample_scores[keep]
 
     gt_lines3d = targets[batch_idx].get('lines3d')
+    lifted = filtered_lifted_predictions(raw_outputs, batch_idx, keep)
 
     if simple_json:
         prediction = build_simple_prediction(
@@ -379,6 +423,10 @@ def create_inference_files(
             lines3d_fitted=lines3d_fitted,
             scores=scores
         )
+        prediction.update(build_depth_prediction(raw_outputs, batch_idx, targets[batch_idx], alignment))
+        prediction.update(lifted)
+        if valid is not None:
+            prediction['lines3d_valid'] = valid
         dest = output_path('simple_json', str(base_name) + '_simple.json')
         save_simple_prediction(dest, prediction)
 
@@ -386,7 +434,9 @@ def create_inference_files(
         dest = output_path('glb_model', str(base_name) + '.glb')
         save_line_model_glb(
             dest,
-            lines3d, lines3d_fitted, gt_lines3d,
+            lines3d[valid] if valid is not None else lines3d,
+            lines3d_fitted[valid] if valid is not None and lines3d_fitted is not None else lines3d_fitted,
+            gt_lines3d,
             prediction_name=glb_prediction_name,
         )
 
@@ -417,7 +467,8 @@ def create_inference_files(
             target=targets[batch_idx], batch_index=batch_idx, sample_index=sample_idx,
             split=split, checkpoint=checkpoint, device=device,
             sample=samples[batch_idx] if prediction_record_save_exact_sample else None,
-            matching=matching, line_depths=sample_line_depths, record_meta=record_meta,
+            matching=matching, line_depths=sample_line_depths, lines3d_valid=valid, record_meta=record_meta,
+            alignment=alignment, lifted_predictions=lifted,
         )
         if prediction_record:
             save_prediction_records(

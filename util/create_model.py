@@ -12,6 +12,8 @@ class LineaModel(torch.nn.Module):
 
     def forward(self, images, orig_target_sizes, targets=None):
         raw_outputs = self.model(images, targets)
+        if self.raw_outputs and hasattr(self.postprocessor, 'prepare_outputs'):
+            raw_outputs = self.postprocessor.prepare_outputs(raw_outputs, targets)
         geometry = {}
         if targets is not None and all('image_size_before_padding' in target for target in targets):
             geometry = {
@@ -68,7 +70,8 @@ def load_checkpoint_model(checkpoint_path: Path | str, *, model_args_overrides=N
 
     update_model_args(model_args)
     model_meta['needs_camera_k'] = (
-        model_args.linea3d and model_args.line3d_pred_strategy == "uv_depth"
+        (model_args.linea3d and model_args.line3d_pred_strategy == "uv_depth")
+        or getattr(model_args, 'joint_line_point_alignment', False)
     )
 
     model, postprocessor = _create_model(model_args)

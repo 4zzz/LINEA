@@ -74,7 +74,10 @@ The script uses the same model, data-loading, inference, and output options as
 to select a record backend. Combined HDF5 files stream records to disk.
 `--prediction-record-save-exact-sample` includes the transformed and padded
 input tensor; it is omitted by default. Records preserve camera metadata,
-filtered line depths, and Git commit/diff metadata.
+filtered line depths, and Git commit/diff metadata. Combined models also include
+unpadded camera-Z `depth`, `depth_mask`, and `depth_metadata` in both simple
+JSON and record predictions. See the [depth output fields](infer_dataset.md#run-inference)
+for resolution, calibration, and scale conventions.
 
 The previous spellings remain aliases: `--prediction-files`,
 `--single-prediction-file` (also `--output`, `-p`, and `-o`), `--glb-models`,
