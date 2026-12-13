@@ -189,9 +189,9 @@ class MoGeV2BB(nn.Module):
     def init_weights(self):
         self.encoder.init_weights()
 
-    def enable_gradient_checkpointing(self):
+    def enable_gradient_checkpointing(self, *, last_n_encoder_blocks: Optional[int] = None):
         if any(parameter.requires_grad for parameter in self.encoder.parameters()):
-            self.encoder.enable_gradient_checkpointing()
+            self.encoder.enable_gradient_checkpointing(last_n_encoder_blocks)
         if self.use_neck:
             self.neck.enable_gradient_checkpointing()
         for head in ['points_head', 'normal_head', 'mask_head']:

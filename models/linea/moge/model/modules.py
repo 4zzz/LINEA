@@ -110,9 +110,13 @@ class DINOv2Encoder(nn.Module):
         pretrained_backbone_state_dict = self.hub_loader(pretrained=True).state_dict()
         self.backbone.load_state_dict(pretrained_backbone_state_dict)
 
-    def enable_gradient_checkpointing(self):
-        for i in range(len(self.backbone.blocks)):
-            wrap_module_with_gradient_checkpointing(self.backbone.blocks[i])
+    def enable_gradient_checkpointing(self, last_n_blocks: Optional[int] = None):
+        blocks = self.backbone.blocks
+        count = len(blocks) if last_n_blocks is None else last_n_blocks
+        if type(count) is not int or not 0 <= count <= len(blocks):
+            raise ValueError(f'last_n_blocks must be an integer between 0 and {len(blocks)}')
+        for i in range(len(blocks) - count, len(blocks)):
+            wrap_module_with_gradient_checkpointing(blocks[i])
 
     def enable_pytorch_native_sdpa(self):
         for i in range(len(self.backbone.blocks)):

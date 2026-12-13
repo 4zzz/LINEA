@@ -34,6 +34,10 @@ def build_mogev2_backbone(args, *, return_encoder_features=False):
                 }
             }
 
+            revision = getattr(args, 'mogev2bb_revision', None)
+            if revision is not None:
+                moge_args['revision'] = revision
+
             neck_cfg = getattr(args, 'mogev2bb_neck_config_override', None)
             if neck_cfg is not None:
                 moge_args['neck_config_override'] = neck_cfg
@@ -51,7 +55,9 @@ def build_mogev2_backbone(args, *, return_encoder_features=False):
                 self.backbone.encoder.requires_grad_(False)
                 self.backbone.encoder.eval()
             if not self.freeze_backbone and getattr(args, 'mogev2bb_gradient_checkpointing', False):
-                self.backbone.enable_gradient_checkpointing()
+                self.backbone.enable_gradient_checkpointing(
+                    last_n_encoder_blocks=getattr(args, 'mogev2bb_checkpoint_last_encoder_blocks', None)
+                )
             # TODO: temporary workaround
             self.backbone.encoder.backbone.mask_token.requires_grad = False
 
