@@ -16,6 +16,7 @@ from torch import nn, Tensor
 import torch.nn.functional as F 
 import torch.nn.init as init 
 
+from .linea_utils import decode_line_depths, line_sine_embedding
 from .dn_components import prepare_for_cdn
 from .attention_mechanism import MSDeformAttn, MSDeformLineAttn
 from .linea_utils import weighting_function, distance2bbox, inverse_sigmoid, get_activation
@@ -86,10 +87,12 @@ class AttnTransformerDecoderLayer(nn.Module):
 
                 # sa
                 self_attn_mask: Optional[Tensor] = None, # mask used for self-attention
+                query_padding_mask: Optional[Tensor] = None, # [B, Q], True for padding
             ):
         # self attention
         q = k = self.with_pos_embed(tgt, tgt_query_pos)
-        tgt2 = self.self_attn(q, k, tgt, attn_mask=self_attn_mask, need_weights=False)[0]
+        tgt2 = self.self_attn(q, k, tgt, attn_mask=self_attn_mask,
+                              key_padding_mask=query_padding_mask, need_weights=False)[0]
         tgt = tgt + self.dropout2(tgt2)
         tgt = self.norm2(tgt)
 
@@ -231,45 +234,13 @@ class LINEATransformerDecoder(nn.Module):
         # inference
         self.eval_idx = eval_idx
 
-    def sine_embedding(self, tensor, hidden_dim):
-        hidden_dim_ = hidden_dim // 2
-        scale = 2 * math.pi
-        dim_t = torch.arange(hidden_dim_, dtype=torch.float32, device=tensor.device)
-        dim_t = 10000 ** (2 * (dim_t // 2) / hidden_dim_)
-        x_embed = tensor[:, :, 0] * scale
-        y_embed = tensor[:, :, 1] * scale
-        pos_x = x_embed[:, :, None] / dim_t
-        pos_y = y_embed[:, :, None] / dim_t
-        pos_x = torch.stack((pos_x[:, :, 0::2].sin(), pos_x[:, :, 1::2].cos()), dim=3).flatten(2)
-        pos_y = torch.stack((pos_y[:, :, 0::2].sin(), pos_y[:, :, 1::2].cos()), dim=3).flatten(2)
-
-        w_embed = tensor[:, :, 2] * scale
-        pos_w = w_embed[:, :, None] / dim_t
-        pos_w = torch.stack((pos_w[:, :, 0::2].sin(), pos_w[:, :, 1::2].cos()), dim=3).flatten(2)
-
-        h_embed = tensor[:, :, 3] * scale
-        pos_h = h_embed[:, :, None] / dim_t
-        pos_h = torch.stack((pos_h[:, :, 0::2].sin(), pos_h[:, :, 1::2].cos()), dim=3).flatten(2)
-
-        pos = torch.cat((pos_y, pos_x, pos_w, pos_h), dim=2)
-        return pos
+    sine_embedding = staticmethod(line_sine_embedding)
 
     def convert_to_deploy(self):
         self.project = weighting_function(self.reg_max, self.up, self.reg_scale, deploy=True)
 
     def _decode_line_depths(self, raw):
-        if self.line_depth_parameterization == 'endpoints':
-            return F.softplus(raw) + 1e-3
-
-        # Use FP32 under AMP so the slope bound stays strictly below one in BF16.
-        if raw.dtype in (torch.float16, torch.bfloat16):
-            raw = raw.float()
-        mid_logit, slope_logit = raw.unbind(dim=-1)
-        z_mid = F.softplus(mid_logit) + 1e-3
-        slope = 0.999 * slope_logit.tanh()
-        # At image coordinate t along the segment, 1/z(t) = (1 + t*slope)/z_mid.
-        # The two endpoints correspond to t=-1 and t=+1.
-        return torch.stack((z_mid / (1 - slope), z_mid / (1 + slope)), dim=-1)
+        return decode_line_depths(raw, self.line_depth_parameterization)
 
     def forward(self, 
         tgt,
@@ -635,9 +606,10 @@ class LINEAPostProcess(nn.Module):
                           For evaluation, this must be the original image size (before any data augmentation)
                           For visualization, this should be the image size after data augment, but before padding
         """
-        out_logits, out_line = outputs['pred_logits'], outputs['pred_lines']
-
-        scores = out_logits[..., 0].sigmoid()
+        out_line = outputs['pred_lines']
+        supplied = outputs.get('line_valid_mask')
+        # Supplied segments have known presence and no classification head.
+        scores = outputs['pred_logits'][..., 0].sigmoid() if supplied is None else supplied.to(out_line)
 
         # convert to [x0, y0, x1, y1] format
         if (image_sizes is None) != (padded_sizes is None):
@@ -649,6 +621,16 @@ class LINEAPostProcess(nn.Module):
 
         if self.deploy_mode:
             return lines, scores
+
+        if supplied is not None:
+            results = []
+            for i, valid in enumerate(supplied):
+                result = {'lines': lines[i, valid], 'scores': scores[i, valid],
+                          'line_depths': outputs['pred_line_depths'][i, valid]}
+                if 'pred_lines3d' in outputs:
+                    result['lines3d'] = outputs['pred_lines3d'][i, valid]
+                results.append(result)
+            return results
 
         results = [{'lines': l, 'scores': s} for s, l in zip(scores, lines)]
 

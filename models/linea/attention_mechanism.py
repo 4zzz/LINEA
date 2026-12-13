@@ -60,14 +60,21 @@ def ms_deform_attn_core_pytorchv2(value, value_spatial_shapes, sampling_location
     return output.transpose(1, 2).contiguous()
 
 
+def split_deformable_values(memory, spatial_shapes, n_heads):
+    """Pack [B, S, C] into one [B * heads, C / heads, H * W] tensor per level."""
+    values = memory.unflatten(-1, (n_heads, -1)).permute(0, 2, 3, 1).flatten(0, 1)
+    return values.split([h * w for h, w in spatial_shapes], dim=-1)
+
+
 class MSDeformAttn(nn.Module):
-    def __init__(self, d_model=256, n_levels=4, n_heads=8, n_points=4):
+    def __init__(self, d_model=256, n_levels=4, n_heads=8, n_points=4, *, precomputed_values=False):
         """
         Multi-Scale Deformable Attention Module
         :param d_model      hidden dimension
         :param n_levels     number of feature levels
         :param n_heads      number of attention heads
-        :param n_points     number of sampling points per attention head per feature level
+        :param n_points     sampling points per head, one count or a count per level
+        :param precomputed_values  receive per-level values already packed by head
         """
         super().__init__()
         if d_model % n_heads != 0:
@@ -82,10 +89,16 @@ class MSDeformAttn(nn.Module):
         self.n_levels = n_levels
         self.n_heads = n_heads
         self.n_points = n_points
+        self.points_per_level = (n_points,) * n_levels if isinstance(n_points, int) else tuple(n_points)
+        if len(self.points_per_level) != n_levels or any(type(n) is not int or n < 1 for n in self.points_per_level):
+            raise ValueError('n_points must specify a positive integer for each feature level')
+        self.total_points = sum(self.points_per_level)
+        level_index = [level for level, count in enumerate(self.points_per_level) for _ in range(count)]
+        self.register_buffer('point_levels', torch.tensor(level_index), persistent=False)
 
-        self.sampling_offsets = nn.Linear(d_model, n_heads * n_levels * n_points * 2)
-        self.attention_weights = nn.Linear(d_model, n_heads * n_levels * n_points)
-        self.value_proj = nn.Linear(d_model, d_model)
+        self.sampling_offsets = nn.Linear(d_model, n_heads * self.total_points * 2)
+        self.attention_weights = nn.Linear(d_model, n_heads * self.total_points)
+        self.value_proj = None if precomputed_values else nn.Linear(d_model, d_model)
         self.output_proj = nn.Linear(d_model, d_model)
 
         self._reset_parameters()
@@ -94,15 +107,16 @@ class MSDeformAttn(nn.Module):
         constant_(self.sampling_offsets.weight.data, 0.)
         thetas = torch.arange(self.n_heads, dtype=torch.float32) * (2.0 * math.pi / self.n_heads)
         grid_init = torch.stack([thetas.cos(), thetas.sin()], -1)
-        grid_init = (grid_init / grid_init.abs().max(-1, keepdim=True)[0]).view(self.n_heads, 1, 1, 2).repeat(1, self.n_levels, self.n_points, 1)
-        for i in range(self.n_points):
-            grid_init[:, :, i, :] *= i + 1
+        directions = grid_init / grid_init.abs().amax(-1, keepdim=True)
+        radii = torch.cat([torch.arange(1, count + 1) for count in self.points_per_level])
+        grid_init = directions[:, None, :] * radii[None, :, None]
         with torch.no_grad():
             self.sampling_offsets.bias = nn.Parameter(grid_init.view(-1))
         constant_(self.attention_weights.weight.data, 0.)
         constant_(self.attention_weights.bias.data, 0.)
-        xavier_uniform_(self.value_proj.weight.data)
-        constant_(self.value_proj.bias.data, 0.)
+        if self.value_proj is not None:
+            xavier_uniform_(self.value_proj.weight.data)
+            constant_(self.value_proj.bias.data, 0.)
         xavier_uniform_(self.output_proj.weight.data)
         constant_(self.output_proj.bias.data, 0.)
 
@@ -112,36 +126,35 @@ class MSDeformAttn(nn.Module):
         :param reference_points            (N, Length_{query}, n_levels, 2), range in [0, 1], top-left (0,0), bottom-right (1, 1), including padding area
                                         or (N, Length_{query}, n_levels, 4), add additional (w, h) to form reference boxes
         :param input_flatten               (N, \sum_{l=0}^{L-1} H_l \cdot W_l, C)
+                                           or per-level (N * heads, C / heads, H_l * W_l) with precomputed_values
         :param input_spatial_shapes        (n_levels, 2), [(H_0, W_0), (H_1, W_1), ..., (H_{L-1}, W_{L-1})]
 
         :return output                     (N, Length_{query}, C)
         """
         N, Len_q, _ = query.shape
-        N, Len_in, _ = input_flatten.shape
         if isinstance(input_spatial_shapes, torch.Tensor):
             input_spatial_shapes = input_spatial_shapes.tolist()
 
-        value = self.value_proj(input_flatten)
-        value = value.view(N, Len_in, self.n_heads, self.d_model // self.n_heads)
-        sampling_offsets = self.sampling_offsets(query).view(N, Len_q, self.n_heads, self.n_levels, self.n_points, 2)
-        attention_weights = self.attention_weights(query).view(N, Len_q, self.n_heads, self.n_levels * self.n_points)
-        attention_weights = F.softmax(attention_weights, -1).view(N, Len_q, self.n_heads, self.n_levels, self.n_points)
-        # N, Len_q, n_heads, n_levels, n_points, 2
+        level_values = input_flatten
+        if self.value_proj is not None:
+            level_values = split_deformable_values(self.value_proj(input_flatten), input_spatial_shapes, self.n_heads)
+        sampling_offsets = self.sampling_offsets(query).view(N, Len_q, self.n_heads, self.total_points, 2)
+        attention_weights = self.attention_weights(query).view(N, Len_q, self.n_heads, self.total_points).softmax(-1)
+        # A single reference broadcasts to all samples. Expand level-specific references in sample order.
+        if reference_points.size(2) != 1:
+            reference_points = reference_points.index_select(2, self.point_levels)
+        references = reference_points.unsqueeze(2)
         if reference_points.shape[-1] == 2:
             offset_normalizer = sampling_offsets.new_tensor([(w, h) for h, w in input_spatial_shapes])
-            sampling_locations = reference_points[:, :, None, :, None, :] \
-                                 + sampling_offsets / offset_normalizer[None, None, None, :, None, :]
+            sampling_locations = references + sampling_offsets / offset_normalizer.index_select(0, self.point_levels)
         elif reference_points.shape[-1] == 4:
-            sampling_locations = reference_points[:, :, None, :, None, :2] \
-                                 + sampling_offsets / self.n_points * reference_points[:, :, None, :, None, 2:] * 0.5
+            counts = sampling_offsets.new_tensor(self.points_per_level).index_select(0, self.point_levels)
+            sampling_locations = references[..., :2] + sampling_offsets / counts[:, None] * references[..., 2:] * 0.5
         else:
             raise ValueError(
                 'Last dim of reference_points must be 2 or 4, but get {} instead.'.format(reference_points.shape[-1]))
-        split_sizes = [h * w for h, w in input_spatial_shapes]
-        level_values = value.permute(0, 2, 3, 1).flatten(0, 1).split(split_sizes, dim=-1)
         output = ms_deform_attn_core_pytorchv2(
-            level_values, input_spatial_shapes, sampling_locations.flatten(3, 4),
-            attention_weights.flatten(3, 4), [self.n_points] * self.n_levels,
+            level_values, input_spatial_shapes, sampling_locations, attention_weights, self.points_per_level,
         )
         output = self.output_proj(output)
         return output

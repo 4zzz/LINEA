@@ -2,6 +2,33 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
+def line_sine_embedding(lines, hidden_dim):
+    """Encode normalized endpoints in the coordinate order used by LINEA checkpoints."""
+    n = hidden_dim // 2
+    frequencies = torch.arange(n, device=lines.device, dtype=torch.float32)
+    frequencies = 10000 ** (2 * (frequencies // 2) / n)
+    coords = lines[..., [1, 0, 2, 3]] * (2 * torch.pi)
+    phase = coords.unsqueeze(-1) / frequencies
+    return torch.stack((phase[..., 0::2].sin(), phase[..., 1::2].cos()), dim=-1).flatten(-3)
+
+
+def decode_line_depths(raw, parameterization):
+    """Decode two logits into camera Z at the ordered image endpoints."""
+    if parameterization == 'endpoints':
+        return F.softplus(raw) + 1e-3
+    if parameterization != 'midpoint_inverse_depth_slope':
+        raise ValueError(f'Unknown line_depth_parameterization: {parameterization!r}')
+    # Keep the slope bound strictly below one under AMP.
+    if raw.dtype in (torch.float16, torch.bfloat16):
+        raw = raw.float()
+    mid_logit, slope_logit = raw.unbind(dim=-1)
+    z_mid = F.softplus(mid_logit) + 1e-3
+    slope = 0.999 * slope_logit.tanh()
+    # At t=-1 and +1 along the projected segment, 1/z(t) = (1 + t*slope)/z_mid.
+    return torch.stack((z_mid / (1 - slope), z_mid / (1 + slope)), dim=-1)
+
+
 def unproject_line_endpoints(lines2d, depths, targets):
     """Lift normalized image endpoints along calibrated rays using camera Z."""
     camera_k = torch.stack([t['camera_K'] for t in targets], dim=0).to(device=lines2d.device, dtype=lines2d.dtype)

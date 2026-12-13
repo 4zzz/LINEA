@@ -73,6 +73,7 @@ class LINEACriterion(nn.Module):
         line3d_scale_blend_steps=None,
         line3d_slope_diagnostics=False,
         line3d_slope_beta=0.1,
+        line3d_endpoint_order='unordered',
     ):
         """ Create the criterion.
         Parameters:
@@ -92,6 +93,10 @@ class LINEACriterion(nn.Module):
         self.final_dn_depth_enabled = weight_dict.get('loss_line3d_dn_final', 0) > 0
         self.line3d_slope_diagnostics = line3d_slope_diagnostics
         self.line3d_slope_beta = line3d_slope_beta
+        if line3d_endpoint_order not in ('ordered', 'unordered'):
+            raise ValueError("line3d_endpoint_order must be 'ordered' or 'unordered'")
+        self.line3d_endpoint_order = line3d_endpoint_order
+        self.endpoint_order_metrics = {}
         self.slope_metrics = {}
         self.validation_metrics = {}
         self.focal_alpha = focal_alpha
@@ -241,8 +246,10 @@ class LINEACriterion(nn.Module):
 
     def _reset_unscaled_losses(self):
         self.unscaled_loss_dict = {}
+        self.endpoint_order_metrics = {}
         self.slope_metrics = {}
         self.validation_metrics = {}
+        self.validation_line3d_per_image = None
 
     def _weight_losses(self, losses, suffix=''):
         """Record raw losses for logging, then apply their configured weights."""
@@ -721,7 +728,8 @@ class LINEACriterion(nn.Module):
             return {'loss_line3d_slope': slope_sum / (denominator.clamp_min(1) / get_world_size())}
         return {}
 
-    def loss_lines3d(self, outputs, targets, indices, num_boxes, return_alignments=False):
+    def loss_lines3d(self, outputs, targets, indices, num_boxes, return_alignments=False,
+                     *, record_validation_line3d=False):
         """Compute aligned endpoint and optional geometry losses for matched lines."""
         assert 'pred_lines3d' in outputs
         if self.joint_line_point_alignment:
@@ -735,6 +743,8 @@ class LINEACriterion(nn.Module):
         blend_scale = dense_fraction < 1.0
         free_scale_losses = []
         losses_per_image = []
+        # Preserve the final aligned numerator per image before batch normalization.
+        validation_sums = outputs['pred_lines3d'].new_zeros(len(targets)) if record_validation_line3d else None
         projection_losses_per_image = []
         projection_consistency_losses_per_image = []
         alignments = []
@@ -800,7 +810,10 @@ class LINEACriterion(nn.Module):
                     scale = free_alignment['scale'].lerp(scale, dense_fraction)
                 losses, alignment = self._aligned_lines3d_loss(
                     src_pts, tgt_pts, fixed_scale=scale, endpoint_multiplier=multiplier)
-            losses_per_image.append(losses.sum())
+            image_loss = losses.sum()
+            losses_per_image.append(image_loss)
+            if validation_sums is not None:
+                validation_sums[batch_i] = image_loss.detach()
             if dn_depth:
                 regular_scales.append(alignment['scale'])
             if compute_gt_projection_loss or compute_projection_consistency_loss or compute_local_loss:
@@ -882,6 +895,8 @@ class LINEACriterion(nn.Module):
 
         zero = outputs['pred_lines3d'].reshape(-1)[:0].sum()
         result = {'loss_line3d': torch.stack(losses_per_image).sum() / num_boxes if losses_per_image else zero}
+        if validation_sums is not None:
+            self.validation_line3d_per_image = validation_sums
         if dn_depth:
             result['loss_line3d_dn_final'] = self._final_dn_depth_loss(outputs, targets, regular_scales, num_boxes)
         diagnostics = self.line3d_slope_diagnostics and not self.training
@@ -1038,7 +1053,8 @@ class LINEACriterion(nn.Module):
         loss_line3d_z = torch.stack(losses_per_image).sum() / num_boxes
         return {'loss_line3d_z': loss_line3d_z}
 
-    def _aligned_lines3d_loss(self, src_pts, tgt_pts, fixed_scale=None, endpoint_multiplier=None):
+    def _aligned_lines3d_loss(self, src_pts, tgt_pts, fixed_scale=None, endpoint_multiplier=None,
+                              *, endpoint_order=None):
         # src_pts, tgt_pts: [M, 2, 3]. Fit and return geometry in native units.
         regression_loss = self._line3d_regression_loss
         if endpoint_multiplier is not None:
@@ -1046,30 +1062,35 @@ class LINEACriterion(nn.Module):
                 return self._line3d_regression_loss(
                     prediction.float() * endpoint_multiplier,
                     ground_truth.float() * endpoint_multiplier)
-        tgt_pts_swapped = tgt_pts[:, [1, 0], :]
-        if fixed_scale is None:
+        ordered = (self.line3d_endpoint_order if endpoint_order is None else endpoint_order) == 'ordered'
+        src_pts_flat = src_pts.reshape(1, -1, 3)
+        initial_use_swapped = None
+        if fixed_scale is not None:
+            scale = fixed_scale.reshape(1)
+            shift = src_pts.new_zeros((1, 3))
+        elif ordered:
+            # The supplied endpoint order fixes the correspondence for the image-level fit.
+            scale, shift = self._fit_line3d_alignment(
+                src_pts_flat, tgt_pts.reshape_as(src_pts_flat), src_pts.new_ones(src_pts_flat.shape[:2]))
+        else:
             scale, shift, initial_use_swapped = fit_matched_lines3d_alignment(
                 src_pts,
                 tgt_pts,
                 self._fit_line3d_alignment,
                 regression_loss,
             )
-        else:
-            scale = fixed_scale.reshape(1)
-            shift = src_pts.new_zeros((1, 3))
-            initial_use_swapped = None
-        src_pts_flat = src_pts.reshape(1, -1, 3)   # [1, 2M, 3]
         src_aligned = scale[:, None, None] * src_pts_flat + shift[:, None, :]
         src_aligned = src_aligned.reshape(-1, 2, 3)
-        loss_direct = regression_loss(src_aligned, tgt_pts)
-        loss_swapped = regression_loss(src_aligned, tgt_pts_swapped)
-
-        loss_direct = loss_direct.sum(dim=(1, 2))
-        loss_swapped = loss_swapped.sum(dim=(1, 2))
-        final_use_swapped = loss_swapped < loss_direct
+        loss_direct = regression_loss(src_aligned, tgt_pts).sum(dim=(1, 2))
+        if ordered:
+            aligned_error = loss_direct
+            final_use_swapped = torch.zeros_like(loss_direct, dtype=torch.bool)
+        else:
+            loss_swapped = regression_loss(src_aligned, tgt_pts.flip(1)).sum(dim=(1, 2))
+            final_use_swapped = loss_swapped < loss_direct
+            aligned_error = torch.minimum(loss_direct, loss_swapped)
         if initial_use_swapped is None:
             initial_use_swapped = final_use_swapped
-        aligned_error = torch.minimum(loss_direct, loss_swapped)
 
         return aligned_error, {
             'scale': scale,
@@ -1217,7 +1238,38 @@ class LINEACriterion(nn.Module):
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
 
-    def forward(self, outputs, targets, return_indices=False, *, indices=None):
+    @torch.no_grad()
+    def _unordered_endpoint_metrics(self, outputs, targets, indices, num_boxes):
+        """Score the same final predictions with the detector's independent unordered fit."""
+        predictions = outputs['pred_lines3d']
+        error_sum = predictions.new_zeros((), dtype=torch.float32)
+        swapped = predictions.new_zeros((), dtype=torch.long)
+        count = 0
+        for prediction, target, (src, tgt) in zip(predictions, targets, indices):
+            if not len(src):
+                continue
+            xyz = prediction[src].reshape(-1, 2, 3)
+            errors, alignment = self._aligned_lines3d_loss(
+                xyz, target['lines3d'][tgt].reshape_as(xyz), endpoint_order='unordered',
+                endpoint_multiplier=self._line3d_endpoint_multiplier(target, xyz))
+            error_sum += errors.sum()
+            swapped += alignment['final_use_swapped'].sum()
+            count += len(src)
+        return {'loss_line3d_unordered_raw': error_sum / num_boxes,
+                'swapped': swapped, 'count': swapped.new_tensor(count)}
+
+    def _final_loss(self, loss, outputs, targets, indices, num_boxes, record_validation_line3d):
+        if loss == 'lines3d' and self.line3d_endpoint_order == 'ordered':
+            self.endpoint_order_metrics = self._unordered_endpoint_metrics(outputs, targets, indices, num_boxes)
+        if loss == 'lines3d' and not self.training:
+            if self.line3d_use_scene_scale:
+                self.validation_metrics['loss_line3d_native_raw'] = self._native_line3d_metric(
+                    outputs, targets, indices, num_boxes)
+            if record_validation_line3d:
+                return self.get_loss(loss, outputs, targets, indices, num_boxes, record_validation_line3d=True)
+        return self.get_loss(loss, outputs, targets, indices, num_boxes)
+
+    def forward(self, outputs, targets, return_indices=False, *, indices=None, record_validation_line3d=False):
         """ This performs the loss computation.
         Parameters:
              outputs: dict of tensors, see the output specification of the model for the format
@@ -1248,12 +1300,7 @@ class LINEACriterion(nn.Module):
         losses = self._weight_losses(self.loss_moge(outputs, targets))
 
         for loss in self.losses:
-            indices_in = indices
-            num_boxes_in = num_boxes
-            if loss == 'lines3d' and self.line3d_use_scene_scale and not self.training:
-                self.validation_metrics['loss_line3d_native_raw'] = self._native_line3d_metric(
-                    outputs, targets, indices_in, num_boxes_in)
-            l_dict = self.get_loss(loss, outputs, targets, indices_in, num_boxes_in)
+            l_dict = self._final_loss(loss, outputs, targets, indices, num_boxes, record_validation_line3d)
             l_dict = self._weight_losses(l_dict)
             losses.update(l_dict)
 
@@ -1286,7 +1333,7 @@ class LINEACriterion(nn.Module):
                 losses.update(l_dict)
 
         # prepare for dn loss
-        dn_meta = outputs['dn_meta']
+        dn_meta = outputs.get('dn_meta')
 
         if self.training and dn_meta and 'aux_denoise' in outputs:
             single_pad, scalar = self.prep_for_dn(dn_meta)
@@ -1448,7 +1495,7 @@ class DFINESetCriterion(LINEACriterion):
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
 
-    def forward(self, outputs, targets):
+    def forward(self, outputs, targets, *, record_validation_line3d=False):
         """ This performs the loss computation.
         Parameters:
              outputs: dict of tensors, see the output specification of the model for the format
@@ -1508,10 +1555,7 @@ class DFINESetCriterion(LINEACriterion):
         for loss in self.losses:
             indices_in = indices_go if loss in ['lines', 'local'] else indices
             num_boxes_in = num_boxes_go if loss in ['lines', 'local'] else num_boxes
-            if loss == 'lines3d' and self.line3d_use_scene_scale and not self.training:
-                self.validation_metrics['loss_line3d_native_raw'] = self._native_line3d_metric(
-                    outputs, targets, indices_in, num_boxes_in)
-            l_dict = self.get_loss(loss, outputs, targets, indices_in, num_boxes_in)
+            l_dict = self._final_loss(loss, outputs, targets, indices_in, num_boxes_in, record_validation_line3d)
             l_dict = self._weight_losses(l_dict)
             losses.update(l_dict)
 
@@ -1627,6 +1671,7 @@ def build_criterion(args):
 
     matcher = build_matcher(args)
     local_loss_kwargs = {
+        'line3d_endpoint_order': getattr(args, 'line3d_endpoint_order', 'unordered'),
         'line3d_slope_diagnostics': diagnostics,
         'line3d_slope_beta': slope_beta,
         'line3d_use_scene_scale': getattr(args, 'line3d_use_scene_scale', False),

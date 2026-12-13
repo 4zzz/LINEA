@@ -14,6 +14,8 @@ import numpy as np
 
 from .depth import DEPTH_FIELDS, resize_depth_target
 
+LINE_IMAGE_MEAN = (0.538, 0.494, 0.453)
+LINE_IMAGE_STD = (0.257, 0.263, 0.273)
 
 def _endpoint_swap_mask(lines):
     return torch.logical_or(
@@ -34,6 +36,11 @@ def _swap_line_endpoints(lines, lines3d, swap_mask):
     lines3d = lines3d.view(-1, 2, 3).clone()
     lines3d[swap_mask] = lines3d[swap_mask][:, [1, 0], :]
     return lines, lines3d.reshape(-1, 6)
+
+
+def order_line_endpoints(lines, lines3d=None):
+    """Order endpoints by x, then y, keeping any paired 3D endpoints aligned."""
+    return _swap_line_endpoints(lines, lines3d, _endpoint_swap_mask(lines))
 
 
 def _clip_lines3d_to_projected_lines(lines3d, source_lines2d, clipped_lines2d):
@@ -547,8 +554,7 @@ class Normalize(object):
             lines = target["lines"]
             if self.normalize_lines:
                 lines = lines / torch.tensor([w, h, w, h], dtype=torch.float32)
-            swap_mask = _endpoint_swap_mask(lines)
-            lines, lines3d = _swap_line_endpoints(lines, target.get("lines3d"), swap_mask)
+            lines, lines3d = order_line_endpoints(lines, target.get("lines3d"))
             target["lines"] = lines
             if lines3d is not None:
                 target["lines3d"] = lines3d

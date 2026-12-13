@@ -235,7 +235,47 @@ class SimpleMinsumMatcher(nn.Module):
         return self.match_from_costs(self.compute_costs(outputs, targets))
 
 
+class GTLineMatcher(nn.Module):
+    """Depth query i was constructed from annotated 2D line i."""
+
+    @torch.no_grad()
+    def forward(self, outputs, targets):
+        indices = []
+        for valid, target in zip(outputs['line_valid_mask'], targets, strict=True):
+            source = torch.where(valid)[0]
+            if len(source) != len(target['lines']):
+                raise ValueError('GT line supervision requires one prediction per annotated segment')
+            indices.append((source, torch.arange(len(source), device=source.device)))
+        return indices
+
+
+class LSDValidationMatcher(torch.nn.Module):
+    """Match detected segments to annotations using the detector's normalized 2D endpoint L1 cost."""
+
+    def __init__(self):
+        super().__init__()
+        self.detected = self.annotated = self.matched = self.empty_images = 0
+
+    @torch.no_grad()
+    def forward(self, outputs, targets):
+        indices = []
+        for lines, valid, target in zip(outputs['pred_lines'], outputs['line_valid_mask'], targets, strict=True):
+            source = torch.where(valid)[0]
+            annotated = target['lines']
+            cost = torch.cdist(lines[source].float(), annotated.float(), p=1)
+            rows, cols = linear_sum_assignment(cost.cpu().numpy())
+            indices.append((source[torch.as_tensor(rows, device=source.device)],
+                            torch.as_tensor(cols, device=source.device)))
+            self.detected += len(source)
+            self.annotated += len(annotated)
+            self.matched += len(rows)
+            self.empty_images += int(len(source) == 0)
+        return indices
+
+
 def build_matcher(args):
+    if args.matcher_type == 'GTLineMatcher':
+        return GTLineMatcher()
     assert args.matcher_type in ['HungarianMatcher', 'SimpleMinsumMatcher'], "Unknown args.matcher_type: {}".format(args.matcher_type)
     if args.matcher_type == 'HungarianMatcher':
         return HungarianMatcher(
