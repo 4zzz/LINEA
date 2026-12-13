@@ -18,8 +18,9 @@ from datasets import build_dataset
 from datasets.loader import build_training_dataloader, inference_dataset_settings
 from engine import evaluate
 from main import create
+from models.linea.matcher import LSDValidationMatcher
 from util.create_model import load_checkpoint_model
-from util.inference_cli import add_argument, add_model_args
+from util.inference_cli import add_argument, add_model_args, add_line_detector_args
 from util.slconfig import DictAction
 
 
@@ -33,6 +34,7 @@ def build_parser():
     add_argument(parser, '--num-workers', type=int, default=2)
     add_argument(parser, '--cpu-threads', type=int, default=4)
     add_argument(parser, '--print-freq', type=int, default=100)
+    add_line_detector_args(parser)
     add_argument(parser, '--output', type=Path, required=True)
     return parser
 
@@ -49,7 +51,7 @@ def run_evaluation(args):
     torch.manual_seed(42)
     started = time.monotonic()
     model, postprocessor, settings, meta = load_checkpoint_model(
-        args.checkpoint, model_args_overrides=args.model_args_overrides,
+        args.checkpoint, model_args_overrides=args.model_args_overrides, use_lsd=args.lsd, deeplsd_weights=args.deeplsd,
     )
     settings = inference_dataset_settings(settings, args.dataset_args_overrides)
     # Exactly one image per loss value, matching the training validation loader.
@@ -63,7 +65,15 @@ def run_evaluation(args):
     if not len(dataset):
         raise ValueError('No eligible samples found; cannot compute a dataset loss')
     loader = build_training_dataloader(dataset, settings, args.split)
+    detect_lines = args.lsd or args.deeplsd is not None
+    if detect_lines:
+        # The checkpoint's index matcher assumes the queries are the annotated lines.
+        # LSD has no class scores. Score its two geometry outputs on the same 2D matches.
+        settings.losses = ['lines', 'lines3d']
+        settings.weight_dict = {'loss_line': 1., 'loss_line3d': 1.}
     criterion = create(settings, 'criterionname')
+    if detect_lines:
+        criterion.matcher = LSDValidationMatcher()
     model.to(device).eval()
     criterion.to(device).eval()
     # engine.evaluate uses FP32, the native model outputs, and no training crops.
@@ -83,6 +93,17 @@ def run_evaluation(args):
         'loss_weights': dict(criterion.weight_dict), 'metrics': metrics,
         'elapsed_seconds': time.monotonic() - started,
     }
+    if getattr(dataset, 'validation_groups', {}):
+        report['line3d_group_averaging'] = 'per_target_line'
+    if detect_lines:
+        matcher = criterion.matcher
+        report.update(line_detector=meta['line_detector'], matching='hungarian_2d_endpoint_l1',
+                      line3d_endpoint_order=criterion.line3d_endpoint_order,
+                      line3d_loss_type=criterion.line3d_loss_type, line3d_smooth_l1_beta=criterion.line3d_smooth_l1_beta,
+                      detected_lines=matcher.detected, annotated_lines=matcher.annotated,
+                      matched_lines=matcher.matched, images_without_detections=matcher.empty_images)
+        if args.deeplsd is not None:
+            report['deeplsd_weights'] = meta['deeplsd_weights']
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_name(args.output.name + '.tmp')
     temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')

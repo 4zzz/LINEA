@@ -22,9 +22,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from datasets import BatchImageCollateFunction
+from datasets.collate import NoPaddingCollateFunction
 from util.inference_cli import (
     add_argument, add_data_loading_args, add_inference_option_args,
-    add_model_args, add_output_args, validate_output_args,
+    add_line_detector_args, add_model_args, add_output_args, validate_output_args,
 )
 from util.inference_output_helpers import (
     build_prediction_file_meta, create_inference_files, prediction_record_path,
@@ -251,11 +252,12 @@ def _make_transform(model_args):
 
 
 class ImagePathDataset(Dataset):
-    def __init__(self, paths, camera_ks, camera_metadata, transform):
+    def __init__(self, paths, camera_ks, camera_metadata, transform, *, use_lsd=False):
         self.paths = paths
         self.camera_ks = camera_ks
         self.camera_metadata = camera_metadata
         self.transform = transform
+        self.use_lsd = use_lsd
 
     def __len__(self):
         return len(self.paths)
@@ -275,8 +277,10 @@ class ImagePathDataset(Dataset):
         if camera_k is not None:
             target["camera_K"] = torch.from_numpy(camera_k.copy())
             target["camera_K_metadata"] = self.camera_metadata[index]
-        image, target = self.transform(image, target)
-        return image, target
+        tensor, target = self.transform(image, target)
+        if self.use_lsd and tensor.shape[-2:] != (height, width):
+            target['lsd_source_gray'] = np.asarray(image.convert('L'))
+        return tensor, target
 
 
 def make_parser():
@@ -295,6 +299,7 @@ def make_parser():
     })
     add_argument(parser, "--image", nargs="+", action="append", type=Path, default=[])
     add_argument(parser, "--image-list", action="append", type=Path, default=[])
+    add_line_detector_args(parser)
     add_argument(parser, "--camera-k", nargs="+", type=float, default=None, metavar="VALUE")
     add_argument(parser, "--camera-k-json", type=Path, default=None)
     add_argument(
@@ -385,11 +390,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     inference_model, model_args, model_meta = create_eval_model_from_checkpoint(
         checkpoint_path, raw_outputs=True, model_args_overrides=args.model_args_overrides,
+        use_lsd=args.lsd, deeplsd_weights=args.deeplsd,
     )
+    detect_lines = args.lsd or args.deeplsd is not None
     joint_depth_lines = getattr(model_args, 'modelname', None) == 'JointDepthLines'
-    if args.glb_model and not (model_args.linea3d or joint_depth_lines):
+    supplied_line_model = getattr(model_args, 'modelname', None) == 'MoGeGTLineDepth'
+    if supplied_line_model and not detect_lines:
+        raise ImageInferenceError('This depth estimator needs 2D segments. Use --lsd or --deeplsd WEIGHTS.')
+    if args.glb_model and not (model_args.linea3d or joint_depth_lines or supplied_line_model):
         raise ImageInferenceError('--glb-model requires a LINEA3D checkpoint.')
     needs_camera_k = model_meta['needs_camera_k'] or (args.glb_model and joint_depth_lines)
+    if supplied_line_model:
+        needs_camera_k = args.glb_model
     camera_ks = []
     camera_metadata = []
     for path in image_paths:
@@ -428,13 +440,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.device = str(device)
     args.checkpoint = checkpoint_path
 
-    dataset = ImagePathDataset(image_paths, camera_ks, camera_metadata, _make_transform(model_args))
+    dataset = ImagePathDataset(image_paths, camera_ks, camera_metadata, _make_transform(model_args), use_lsd=detect_lines)
     eval_size = getattr(model_args, "eval_spatial_size", None)
     base_size = eval_size[0] if isinstance(eval_size, (list, tuple)) else eval_size
     collate = BatchImageCollateFunction(base_size=base_size) if base_size is not None else BatchImageCollateFunction()
+    batch_size = args.batch_size
+    if detect_lines:
+        # A depth-only image can share a batch with other depth-only images. Camera-space
+        # unprojection requires K for every image in a batch.
+        has_camera = [k is not None for k in camera_ks]
+        if any(has_camera) and not all(has_camera):
+            batch_size = 1
+        if batch_size == 1 and getattr(model_args, 'eval_collate_strategy', 'default') == 'no_padding':
+            collate = NoPaddingCollateFunction()
     dataloader = DataLoader(
         dataset,
-        batch_size=args.batch_size,
+        batch_size=batch_size,
         shuffle=False,
         drop_last=False,
         collate_fn=collate,
@@ -453,6 +474,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if wants_records:
         file_meta = build_prediction_file_meta(args, model_args, model_meta, REPO_ROOT, has_ground_truth=False)
         file_meta['export'].update(device=str(device), prediction_threshold=args.pred_threshold)
+        if detect_lines:
+            file_meta['export']['line_detector'] = 'opencv_lsd' if args.lsd else 'deeplsd'
+            if args.deeplsd is not None:
+                file_meta['export']['deeplsd_weights'] = model_meta['deeplsd_weights']
         file_meta['model'] = {
             'training_dataset_name': getattr(model_args, 'dataset_name', None),
             'linea3d': bool(model_args.linea3d),
@@ -463,10 +488,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     with torch.no_grad(), ExitStack() as stack:
         for samples, targets in dataloader:
             samples = samples.to(device)
+            sources = [target.pop('lsd_source_gray', None) for target in targets] if detect_lines else []
+            model_inputs = {'source_grays': sources} if any(s is not None for s in sources) else {}
             targets = [{key: value.to(device) if torch.is_tensor(value) else value
                         for key, value in target.items()} for target in targets]
             original_sizes = torch.stack([target['orig_size'].flip(0) for target in targets])
-            raw_outputs, lines, scores = inference_model(samples, original_sizes, targets)
+            raw_outputs, lines, scores = inference_model(samples, original_sizes, targets, **model_inputs)
             for batch_index in range(len(targets)):
                 create_image_inference_files(
                     args=args, file_meta=file_meta, stack=stack,

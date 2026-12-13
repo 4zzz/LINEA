@@ -10,8 +10,10 @@ class LineaModel(torch.nn.Module):
         self.postprocessor = postprocessor.deploy()
         self.raw_outputs = raw_outputs
 
-    def forward(self, images, orig_target_sizes, targets=None):
-        raw_outputs = self.model(images, targets)
+    def forward(self, images, orig_target_sizes, targets=None, *, lines2d=None, **model_inputs):
+        if lines2d is not None:
+            model_inputs['lines2d'] = lines2d
+        raw_outputs = self.model(images, targets, **model_inputs)
         if self.raw_outputs and hasattr(self.postprocessor, 'prepare_outputs'):
             raw_outputs = self.postprocessor.prepare_outputs(raw_outputs, targets)
         geometry = {}
@@ -46,8 +48,11 @@ def update_model_args(model_args):
     # for safety output_dir is removed so training info is overwritten by dataset loader
     model_args.output_dir = None
 
-def load_checkpoint_model(checkpoint_path: Path | str, *, model_args_overrides=None):
-    """Restore the native model for validation, before inference deployment."""
+def load_checkpoint_model(checkpoint_path: Path | str, *, model_args_overrides=None, use_lsd=False,
+                          deeplsd_weights=None):
+    """Optionally wrap a supplied-line depth checkpoint with OpenCV LSD or pretrained DeepLSD."""
+    if use_lsd and deeplsd_weights is not None:
+        raise ValueError('Select one 2D line detector')
     checkpoint_path = Path(checkpoint_path).expanduser().resolve()
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
@@ -68,6 +73,9 @@ def load_checkpoint_model(checkpoint_path: Path | str, *, model_args_overrides=N
     for name, value in (model_args_overrides or {}).items():
         setattr(model_args, name, value)
 
+    detect_lines = use_lsd or deeplsd_weights is not None
+    if detect_lines and model_args.modelname != 'MoGeGTLineDepth':
+        raise ValueError('LSD line-depth inference requires a MoGeGTLineDepth checkpoint.')
     update_model_args(model_args)
     model_meta['needs_camera_k'] = (
         (model_args.linea3d and model_args.line3d_pred_strategy == "uv_depth")
@@ -85,12 +93,20 @@ def load_checkpoint_model(checkpoint_path: Path | str, *, model_args_overrides=N
 
     model.load_state_dict(state)
 
+    if detect_lines:
+        from models.linea.lsd_line_depth import LSDLineDepth
+        normalized_images = not getattr(model_args, 'mono3d_do_not_normalize_images', False)
+        model = LSDLineDepth(model, normalized_images=normalized_images, deeplsd_weights=deeplsd_weights)
+        model_meta.update(line_detector='opencv_lsd' if use_lsd else 'deeplsd', needs_camera_k=False)
+        if deeplsd_weights is not None:
+            model_meta['deeplsd_weights'] = str(Path(deeplsd_weights).expanduser().resolve())
+
     return model.eval(), postprocessor, model_args, model_meta
 
 
 def create_eval_model_from_checkpoint(checkpoint_path: Path | str, raw_outputs: bool = False,
-                                      *, model_args_overrides=None):
+                                      *, model_args_overrides=None, use_lsd=False, deeplsd_weights=None):
     model, postprocessor, model_args, model_meta = load_checkpoint_model(
-        checkpoint_path, model_args_overrides=model_args_overrides,
+        checkpoint_path, model_args_overrides=model_args_overrides, use_lsd=use_lsd, deeplsd_weights=deeplsd_weights,
     )
     return LineaModel(model, postprocessor, raw_outputs).eval(), model_args, model_meta

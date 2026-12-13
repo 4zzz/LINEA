@@ -22,6 +22,13 @@ def option_aliases(*option_strings):
 def add_argument(parser_or_group, *option_strings, **kwargs):
     return parser_or_group.add_argument(*option_aliases(*option_strings), **kwargs)
 
+def add_line_detector_args(parser):
+    detectors = parser.add_mutually_exclusive_group()
+    add_argument(detectors, '--lsd', action='store_true',
+                 help='Detect 2D segments with OpenCV LSD and lift them with a supplied-line depth checkpoint')
+    add_argument(detectors, '--deeplsd', type=Path, metavar='WEIGHTS',
+                 help='Detect 2D segments with pretrained DeepLSD and lift them with a supplied-line depth checkpoint')
+
 def add_model_args(parser): 
     add_argument(parser, '--device', type=str, default='cuda')
     add_argument(parser, "--checkpoint", required=True, type=Path)

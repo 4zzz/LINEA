@@ -22,6 +22,7 @@ from util.inference_cli import (
     add_argument,
     add_data_loading_args,
     add_inference_option_args,
+    add_line_detector_args,
     add_model_args,
     add_output_args,
     validate_output_args,
@@ -34,8 +35,9 @@ from util.slconfig import DictAction
 from util.create_model import create_eval_model_from_checkpoint
 from datasets.monolines3d import Monolines3D
 from datasets import build_dataset, BatchImageCollateFunction
+from datasets.collate import NoPaddingCollateFunction
 from datasets.loader import inference_dataset_settings
-from models.linea.matcher import build_matcher
+from models.linea.matcher import GTLineMatcher, LSDValidationMatcher, build_matcher
 from models.linea.criterion import LINEACriterion
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_model_args(parser)
     add_data_loading_args(parser, include_split=True)
     add_inference_option_args(parser)
+    add_line_detector_args(parser)
     add_output_args(parser)
     add_argument(parser, '--max-samples', type=int, default=None)
     add_argument(
@@ -130,10 +133,15 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
         device_name = "cpu"
     device = torch.device(device_name)
 
+    use_lsd = getattr(args, 'lsd', False)
+    deeplsd_weights = getattr(args, 'deeplsd', None)
+    detect_lines = use_lsd or deeplsd_weights is not None
     model, model_args, model_meta = create_eval_model_from_checkpoint(
         args.checkpoint,
         raw_outputs=True,
         model_args_overrides=args.model_args_overrides,
+        use_lsd=use_lsd,
+        deeplsd_weights=deeplsd_weights,
     )
 
     if required_dataset_name is not None and model_args.dataset_name != required_dataset_name:
@@ -142,9 +150,10 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
             f"the checkpoint uses dataset {model_args.dataset_name!r}."
         )
 
+    settings = inference_dataset_settings(model_args, args.dataset_args_overrides)
     dataset = build_dataset(
         image_set=args.split, 
-        args=inference_dataset_settings(model_args, args.dataset_args_overrides),
+        args=settings,
         write_dataset_info=False
     )
 
@@ -153,6 +162,10 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
         collate_fn = collate_type(base_size=model_args.eval_spatial_size[0])
     else:
         collate_fn = collate_type()
+    if detect_lines and args.split != 'train' and getattr(settings, 'eval_collate_strategy', 'default') == 'no_padding':
+        if args.batch_size != 1:
+            raise ValueError('This checkpoint uses unpadded validation with batch size 1')
+        collate_fn = NoPaddingCollateFunction()
 
     dataloader = DataLoader(
         dataset,
@@ -162,13 +175,14 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
         num_workers=args.num_workers,
     )
 
-    matcher = build_matcher(model_args)
+    matcher = LSDValidationMatcher() if detect_lines else build_matcher(model_args)
     criterion = LINEACriterion(
         model_args.num_classes, 
         matcher=matcher, 
         weight_dict={},
         focal_alpha=model_args.focal_alpha, 
         losses=[], 
+        line3d_endpoint_order=getattr(model_args, 'line3d_endpoint_order', 'unordered'),
         line3d_alignment=getattr(model_args, 'line3d_alignment',
                                  'scale_only' if getattr(model_args, 'modelname', None) == 'JointDepthLines'
                                  else 'xyz_shift'),
@@ -186,6 +200,10 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
 
     wants_records = args.prediction_record or args.single_prediction_record is not None
     file_meta = build_prediction_file_meta(args, model_args, model_meta, REPO_ROOT) if wants_records else None
+    if file_meta is not None and detect_lines:
+        file_meta['export'].update(line_detector=model_meta['line_detector'], matching='hungarian_2d_endpoint_l1')
+        if deeplsd_weights is not None:
+            file_meta['export']['deeplsd_weights'] = model_meta['deeplsd_weights']
     base_name_fn = partial(
         dataset_base_name, output_dir=args.output_dir,
         output_naming=args.output_naming, dataset_root=args.dataset_root,
@@ -203,8 +221,12 @@ def run_inference(args: argparse.Namespace, *, required_dataset_name: str | None
             ).to(device)
 
             raw_outputs, lines, scores = model(samples, orig_target_sizes, targets)
-            matching_costs = matcher.compute_costs(raw_outputs, targets)
-            indices = matcher.match_from_costs(matching_costs)
+            if detect_lines or isinstance(matcher, GTLineMatcher):
+                indices = matcher(raw_outputs, targets)
+                matching_costs = [None] * len(targets)
+            else:
+                matching_costs = matcher.compute_costs(raw_outputs, targets)
+                indices = matcher.match_from_costs(matching_costs)
 
             alignment_indices = []
             validity = raw_outputs.get('pred_lines3d_valid')

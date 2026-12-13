@@ -150,7 +150,7 @@ class PredictionRecordWriter:
         elif exc_type is None:
             save_prediction_records(self.path, self.records, dataset_name=self.dataset_name, meta=self.meta)
 
-def draw_2d_lines(image, lines, scores, gt_lines=None):
+def draw_2d_lines(image, lines, scores, gt_lines=None, *, show_scores=True):
     """Return an RGB image with pixel-coordinate lines and prediction scores."""
     image = image.convert("RGB")
     drawing = ImageDraw.Draw(image)
@@ -167,8 +167,9 @@ def draw_2d_lines(image, lines, scores, gt_lines=None):
     endpoints_list = as_list(lines.reshape(-1, 4))
     score_list = as_list(scores.reshape(-1))
     for endpoints, score in zip(endpoints_list, score_list):
-        drawing.line(endpoints, fill="red", width=5)
-        drawing.text((endpoints[0], endpoints[1]), f"{score:.2f}", fill="blue")
+        drawing.line(endpoints, fill="red", width=5 if show_scores else 1)
+        if show_scores:
+            drawing.text((endpoints[0], endpoints[1]), f"{score:.2f}", fill="blue")
     return image
 
 
@@ -210,6 +211,14 @@ def build_matching_record(
     alignment_info=None,
 ):
     src_indices, tgt_indices = indices
+    if costs is None:
+        # Supplied GT segments already have a correspondence. There is no cost matrix.
+        return {
+            'method': type(matcher).__name__,
+            'num_predictions': len(src_indices), 'num_targets': len(target['lines']),
+            'pairs': [{'prediction_index': i, 'target_index': j}
+                      for i, j in zip(src_indices.tolist(), tgt_indices.tolist())],
+        }
     src_indices = src_indices.to(costs['total'].device)
     tgt_indices = tgt_indices.to(costs['total'].device)
     num_predictions, num_targets = costs['total'].shape
@@ -395,6 +404,8 @@ def create_inference_files(
     batch_scores = scores
     sample_scores = scores[batch_idx]
     keep = sample_scores > pred_threshold
+    if 'line_valid_mask' in raw_outputs:
+        keep = keep & raw_outputs['line_valid_mask'][batch_idx]
     lines2d = lines[batch_idx][keep]
     lines3d = raw_outputs["pred_lines3d"][batch_idx][keep] if 'pred_lines3d' in raw_outputs else None
     valid = raw_outputs.get('pred_lines3d_valid')
@@ -423,6 +434,8 @@ def create_inference_files(
             lines3d_fitted=lines3d_fitted,
             scores=scores
         )
+        if sample_line_depths is not None and 'line_valid_mask' in raw_outputs:
+            prediction['line_depths'] = sample_line_depths
         prediction.update(build_depth_prediction(raw_outputs, batch_idx, targets[batch_idx], alignment))
         prediction.update(lifted)
         if valid is not None:
@@ -443,7 +456,8 @@ def create_inference_files(
     if lines_2d_png:
         with Image.open(targets[batch_idx]['image_path']) as image:
             gt_lines2d_pixels = targets[batch_idx].get('original_lines2d')
-            visualization = draw_2d_lines(image, lines2d, scores, gt_lines2d_pixels)
+            visualization = draw_2d_lines(image, lines2d, scores, gt_lines2d_pixels,
+                                          show_scores='line_valid_mask' not in raw_outputs)
         visualization.save(output_path('lines_2d_png', str(base_name) + '.png'))
 
     if prediction_record or single_prediction_record is not None:

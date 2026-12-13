@@ -3,6 +3,66 @@
 `tools/infer_images.py` runs a checkpoint on explicitly selected images without
 building or scanning the training dataset.
 
+## LSD segments with a trained endpoint-depth estimator
+
+For a `MoGeGTLineDepth` checkpoint, pass `--lsd` to detect segments with
+OpenCV on the original image. The estimator receives the image and all detected
+segments in the same endpoint order and normalized coordinates used in training.
+
+```bash
+venv314/bin/python tools/infer_images.py \
+  --checkpoint output/moge_gt_line_depth/vitb_endpoints_ordered_shared_3layers/checkpoint0049.pth \
+  --lsd --image path/to/image.jpg \
+  --prediction-record --simple-json --output-dir output/lsd_depth
+```
+
+For DeepLSD, replace `--lsd` with `--deeplsd /path/to/deeplsd_md.tar`.
+This uses the official single-scale inference model with normal filtering and
+merging disabled. Install the upstream inference dependencies in the same
+Python environment. [DeepLSD installation and pretrained weights](https://github.com/cvg/DeepLSD)
+
+The same options work with `tools/eval_dataset.py --split val`. The evaluator
+matches segments one-to-one using normalized 2D endpoint L1 distance before
+scoring both 2D and 3D geometry. The report includes detected, annotated and
+matched segment counts.
+
+`lines2d` contains original-image pixels. Each corresponding `line_depths` pair
+gives camera Z at those endpoints in the model's learned scale. Add `--camera-k`
+or `--camera-k-json` with intrinsics in original-image pixels to also export
+camera-space `lines3d`. With intrinsics, `--glb-model` saves a 3D preview.
+The exported score is 1 for every detected segment and indicates presence.
+An image with zero detections produces empty line arrays.
+
+The same detector and depth estimator are available as one PyTorch module.
+Call `model(images)` for normalized segments and endpoint depths. Supply a
+pixel-space intrinsic matrix per image to also get XYZ in the same forward pass.
+
+```python
+import torch
+from util.create_model import load_checkpoint_model
+
+model, _, _, _ = load_checkpoint_model(checkpoint_path, use_lsd=True)
+model = model.to(device).eval()
+with torch.inference_mode():
+    # images: [B, 3, H, W], floating-point RGB in [0, 1] for this checkpoint
+    out = model(images, [{"camera_K": k} for k in intrinsics])
+    valid = out["line_valid_mask"][0]
+    lines = out["pred_lines"][0, valid]        # normalized (x1, y1, x2, y2)
+    depths = out["pred_line_depths"][0, valid] # endpoint Z in the same order
+    xyz = out["pred_lines3d"][0, valid].reshape(-1, 2, 3)
+```
+
+For the DeepLSD module, call
+`load_checkpoint_model(checkpoint_path, deeplsd_weights="/path/to/deeplsd_md.tar")`.
+
+Use intrinsics in input-image pixels. For a batch with right or bottom padding,
+pass the existing target dictionaries containing `image_size_before_padding`.
+LSD runs on the CPU over the real image area. The depth network runs on the model
+device. Variable detection counts are padded in the output and identified by
+`line_valid_mask`.
+
+## Image selection and output
+
 Infer one image:
 
 ```bash
