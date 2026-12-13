@@ -13,3 +13,5 @@ clean_pth_files.py
 configs/dfine/
 output/
 examples/output/
+*.pth
+*.pth.bak
