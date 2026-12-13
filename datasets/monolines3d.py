@@ -201,6 +201,10 @@ def build_args(parser, required=None):
         metavar='JSON_PATH',
         help='JSON list of validation image paths; the JSON file path may be absolute or relative to the dataset root.',
     )
+    parser.add_argument(
+        '--mono3d_validation_scene_sample_count', type=int, default=None,
+        help='Number of leading paths in the validation list drawn from fully held-out scenes.',
+    )
     parser.add_argument('--mono3d_single_scene_root', type=bool, default=False)
     parser.add_argument('--mono3d_preload_images', type=bool, default=False)
     parser.add_argument('--mono3d_load_depth', action='store_true', default=False,
@@ -271,6 +275,7 @@ class Monolines3D(torch.utils.data.Dataset):
         load_depth=False,
         scene_depth_dir='depth',
         train_projected_annotations_file=None,
+        validation_scene_sample_count=None,
     ):
         self.split = split
         self.train2d = train2d
@@ -320,15 +325,31 @@ class Monolines3D(torch.utils.data.Dataset):
                 )
 
         self.validation_samples = None
+        self.validation_groups = {}
         if validation_samples is not None:
             if isinstance(validation_samples, (str, os.PathLike)):
                 validation_samples = [validation_samples]
-            self.validation_samples = set()
+            ordered_paths = []
             for sample in validation_samples:
                 path = Path(sample)
                 if path.is_absolute() or '..' in path.parts or not path.parts:
                     raise ValueError(f'Validation sample must be an image path relative to the dataset root: {sample!r}')
-                self.validation_samples.add(path)
+                ordered_paths.append(path)
+            self.validation_samples = set(ordered_paths)
+        if split == 'val' and validation_scene_sample_count is not None:
+            if (self.validation_samples is None or type(validation_scene_sample_count) is not int
+                    or not 0 < validation_scene_sample_count < len(ordered_paths)):
+                raise ValueError('mono3d_validation_scene_sample_count must split an ordered validation list '
+                                 'into two nonempty parts')
+            if len(ordered_paths) != len(self.validation_samples):
+                raise ValueError('Grouped validation requires unique image paths')
+            datasets = {'megadepth': 'megadepth', 'scannetpp': 'scannet'}
+            for index, path in enumerate(ordered_paths):
+                dataset = datasets.get(path.parts[0])
+                if dataset is None:
+                    raise ValueError(f'Unsupported dataset in grouped validation: {path}')
+                subset = 'scenes' if index < validation_scene_sample_count else 'samples'
+                self.validation_groups[str(root_dir / path)] = f'{dataset}_{subset}'
         missing_validation_samples = set(self.validation_samples or ())
 
         if single_scene_root:
@@ -1037,7 +1058,7 @@ def make_coco_transforms(image_set, args=None):
         T.ToTensor(),
     ]
     if args.mono3d_do_not_normalize_images is False:
-        ts.append(T.Normalize([0.538, 0.494, 0.453], [0.257, 0.263, 0.273]))
+        ts.append(T.Normalize(T.LINE_IMAGE_MEAN, T.LINE_IMAGE_STD))
     else:
         ts.append(T.Normalize([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]))
     normalize = T.Compose(ts)
@@ -1111,6 +1132,7 @@ def build_mono3d_from_args(image_set, args, experiment_dir=None):
         "split": image_set,
         "validation_samples": getattr(args, 'mono3d_validation_samples', None),
         "validation_samples_file": getattr(args, 'mono3d_validation_samples_file', None),
+        "validation_scene_sample_count": getattr(args, 'mono3d_validation_scene_sample_count', None),
         "train2d": args.mono3d_train2d,
         "use_image_normalized_target_line_coords": args.mono3d_use_image_normalized_target_line_coords,
         "normalize_3d_line_space": args.mono3d_normalize_3d_line_space,

@@ -201,7 +201,10 @@ def checkpoint_has_warmup_state(checkpoint: Path) -> bool:
     import torch
 
     value = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
-    return isinstance(value, dict) and value.get("warmup_scheduler") is not None
+    return isinstance(value, dict) and (
+        value.get("warmup_scheduler") is not None
+        or (value.get("lr_schedule_unit") == "update" and "optimizer_updates" in value)
+    )
 
 
 def load_merged_config(config: Path, overrides: dict[str, Any]) -> dict[str, Any]:
@@ -254,7 +257,9 @@ def validate_continuation(
     last_logged_epoch: int | None,
     warmup_state_available: bool | None = None,
 ) -> None:
-    if merged_config.get("use_warmup", False) and warmup_state_available is not True:
+    if (merged_config.get("use_warmup", False)
+            and merged_config.get("lr_drop_updates") is None
+            and warmup_state_available is not True):
         raise ContinuationError(
             "Safe continuation with use_warmup=True requires a checkpoint containing "
             "warmup-scheduler state (warmup_scheduler). Select a compatible checkpoint or resume after "
@@ -563,7 +568,7 @@ def run(cli_args: list[str] | None = None) -> int:
     runtime_changes = changed_runtime_values(args, saved_args)
     last_logged_epoch = read_last_logged_epoch(source_output)
     warmup_state_available = None
-    if merged_config.get("use_warmup", False):
+    if merged_config.get("use_warmup", False) and merged_config.get("lr_drop_updates") is None:
         warmup_state_available = checkpoint_has_warmup_state(checkpoint)
 
     ensure_destination(source_output, destination)

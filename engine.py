@@ -5,6 +5,7 @@ Train and eval functions used in main.py
 
 import math
 import sys
+from bisect import bisect_right
 from typing import Iterable
 
 import torch
@@ -45,6 +46,29 @@ def _get_scheduled_loss_weight(
 
     if loss_name not in criterion.weight_dict:
         return None
+
+    if schedule == 'piecewise_linear':
+        points_key = f'{config_prefix}_points'
+        points = getattr(args, points_key, None)
+        if not isinstance(points, (list, tuple)) or not points or any(
+            not isinstance(point, (list, tuple)) or len(point) != 2 for point in points
+        ):
+            raise ValueError(f'{points_key} must contain (step, weight) pairs')
+        steps, weights = zip(*points)
+        if (any(type(step) is not int or step < 0 for step in steps)
+                or any(start >= end for start, end in zip(steps, steps[1:]))
+                or any(type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0
+                       for weight in weights)):
+            raise ValueError(f'{points_key} requires increasing nonnegative integer steps '
+                             'and finite nonnegative weights')
+        right = bisect_right(steps, global_step)
+        if right == 0:
+            return weights[0]
+        if right == len(steps):
+            return weights[-1]
+        left = right - 1
+        alpha = (global_step - steps[left]) / (steps[right] - steps[left])
+        return weights[left] + alpha * (weights[right] - weights[left])
 
     base_weights = getattr(criterion, '_base_scheduled_loss_weights', None)
     if base_weights is None:
@@ -107,6 +131,20 @@ def _get_projection_loss_weights(args, criterion, global_step):
     }
 
 
+def apply_training_loss_schedule(args, criterion, step):
+    update_blend = getattr(criterion, 'update_line3d_scale_blend', None)
+    fraction = update_blend(step) if update_blend is not None else None
+    weight = _get_line3d_loss_weight(args, criterion, step)
+    if weight is not None:
+        criterion.weight_dict['loss_line3d'] = weight
+        if getattr(criterion, 'final_dn_depth_enabled', False):
+            ratio = args.weight_dict['loss_line3d_dn_final'] / args.weight_dict['loss_line3d']
+            criterion.weight_dict['loss_line3d_dn_final'] = ratio * weight
+    criterion.weight_dict.update(_get_local_line3d_loss_weights(args, criterion, step))
+    criterion.weight_dict.update(_get_projection_loss_weights(args, criterion, step))
+    return fraction
+
+
 def _update_loss_weight_meters(metric_logger, criterion):
     for name, value in criterion.weight_dict.items():
         meter_name = f'{name}_w'
@@ -122,6 +160,22 @@ def _get_raw_loss_dict(criterion):
     }
 
 
+def _log_endpoint_order_metrics(criterion, metric_logger):
+    metrics = getattr(criterion, 'endpoint_order_metrics', {})
+    if not metrics:
+        return {}
+    totals = utils.reduce_dict(metrics, average=False)
+    loss = totals['loss_line3d_unordered_raw'].item() / utils.get_world_size()
+    metric_logger.update(loss_line3d_unordered_raw=loss)
+    scalars = {'LossRaw/loss_line3d_unordered': loss}
+    count = int(totals['count'].item())
+    if count:
+        fraction = totals['swapped'].item() / count
+        metric_logger.meters['line3d_unordered_swap_fraction'].update(fraction, n=count)
+        scalars['Alignment/line3d_unordered_swap_fraction'] = fraction
+    return scalars
+
+
 @torch.no_grad()
 def _collect_line3d_depth_stats(outputs, targets, *, synchronize=False):
     """Log available depths without reducing empty tensors.
@@ -133,6 +187,8 @@ def _collect_line3d_depth_stats(outputs, targets, *, synchronize=False):
         return {}
 
     pred_depths = outputs['pred_line_depths']
+    if 'line_valid_mask' in outputs:
+        pred_depths = pred_depths[outputs['line_valid_mask']]
     target_depths = [target['lines3d'].reshape(-1, 2, 3)[..., 2].reshape(-1)
                      for target in targets or () if 'lines3d' in target]
     tgt_depths = torch.cat(target_depths) if target_depths else pred_depths.new_empty(0)
@@ -163,11 +219,24 @@ def _collect_line3d_depth_stats(outputs, targets, *, synchronize=False):
     return stats
 
 
+class _RemainingBatches:
+    def __init__(self, iterator, size):
+        self.iterator = iterator
+        self.size = size
+
+    def __iter__(self):
+        return self.iterator
+
+    def __len__(self):
+        return self.size
+
+
 def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, max_norm: float = 0, writer=None,
                     lr_scheduler=None, warmup_scheduler=None, args=None, ema_m=None,
-                    scaler=None):
+                    scaler=None, after_batch=None, first_batch=0, finish_batch_replay=None,
+                    get_optimizer_updates=None):
     amp_dtype = get_amp_dtype(args)
     if scaler is None:
         scaler = torch.amp.GradScaler(
@@ -176,30 +245,29 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         )
     model.train()
     criterion.train()
-    update_scale_blend = getattr(criterion, 'update_line3d_scale_blend', None)
     metric_logger = utils.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = args.print_freq
     
-    for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+    batches = data_loader
+    if first_batch:
+        iterator = iter(data_loader)
+        for _ in range(first_batch):
+            next(iterator)
+        finish_batch_replay()
+        batches = _RemainingBatches(iterator, len(data_loader) - first_batch)
+
+    for i, (samples, targets) in enumerate(metric_logger.log_every(batches, print_freq, header), start=first_batch):
 
         samples = samples.to(device)
         targets = _move_targets_to_device(targets, device)
 
-        global_step = epoch * len(data_loader) + i
-        dense_scale_fraction = update_scale_blend(global_step) if update_scale_blend is not None else None
+        global_step = get_optimizer_updates() if get_optimizer_updates is not None else epoch * len(data_loader) + i
+        learning_rates = [group['lr'] for group in optimizer.param_groups]
+        dense_scale_fraction = apply_training_loss_schedule(args, criterion, global_step)
         if dense_scale_fraction is not None:
             metric_logger.update(dense_scale_fraction=dense_scale_fraction)
-        line3d_loss_weight = _get_line3d_loss_weight(args, criterion, global_step)
-        if line3d_loss_weight is not None:
-            criterion.weight_dict['loss_line3d'] = line3d_loss_weight
-            if getattr(criterion, 'final_dn_depth_enabled', False):
-                # Preserve the DN-to-regular weight ratio throughout the 3D warmup.
-                ratio = args.weight_dict['loss_line3d_dn_final'] / args.weight_dict['loss_line3d']
-                criterion.weight_dict['loss_line3d_dn_final'] = ratio * line3d_loss_weight
-        criterion.weight_dict.update(_get_local_line3d_loss_weights(args, criterion, global_step))
-        criterion.weight_dict.update(_get_projection_loss_weights(args, criterion, global_step))
         _update_loss_weight_meters(metric_logger, criterion)
 
 
@@ -256,15 +324,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         )
         if depth_stats_reduced:
             metric_logger.update(**{k: v.item() for k, v in depth_stats_reduced.items()})
-        metric_logger.update(lr=optimizer.param_groups[0]["lr"])
+        metric_logger.update(lr=learning_rates[0])
+        endpoint_scalars = _log_endpoint_order_metrics(criterion, metric_logger)
 
         if writer and utils.is_main_process() and global_step % 10 == 0:
+            for name, value in endpoint_scalars.items():
+                writer.add_scalar(name, value, global_step)
             writer.add_scalar('Loss/total', loss_value, global_step)
             if dense_scale_fraction is not None:
                 writer.add_scalar('Alignment/dense_scale_fraction', dense_scale_fraction, global_step)
             writer.add_scalar('LossRaw/total', raw_loss_value, global_step)
-            for j, pg in enumerate(optimizer.param_groups):
-                writer.add_scalar(f'Lr/pg_{j}', pg['lr'], global_step)
+            for j, lr in enumerate(learning_rates):
+                writer.add_scalar(f'Lr/pg_{j}', lr, global_step)
             for k, v in loss_dict_reduced.items():
                 writer.add_scalar(f'Loss/{k}', v.item(), global_step)
             for k, v in raw_loss_dict_reduced.items():
@@ -274,18 +345,24 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             for name, value in criterion.weight_dict.items():
                 writer.add_scalar(f'LossWeight/{name}', value, global_step)
 
+        if after_batch is not None:
+            del outputs, losses, loss_dict, loss_dict_reduced, losses_reduced_scaled
+            after_batch(epoch, i + 1)
+
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
     print("Averaged stats:", metric_logger)
     return {k: meter.global_avg for k, meter in metric_logger.meters.items() if meter.count > 0}
 
 
-def _log_lifted_validation(criterion, postprocessor, outputs, targets, indices, logger):
+def _log_lifted_validation(criterion, postprocessor, outputs, targets, indices, logger,
+                           *, record_validation_line3d=False):
     # The sparse criterion normalizes by all target lines in the distributed step.
     # Also report the mean per image used in the single-image IMW evaluation.
     sums = outputs['pred_lines'].new_zeros(3)
     metric_prefix = 'line3d_lifted' if 'pred_lines3d' in outputs else 'line3d'
     methods = (('pred_lines3d', metric_prefix), ('pred_lines3d_endpoints', metric_prefix + '_endpoints'))
+    per_image = sums.new_zeros(len(targets)) if record_validation_line3d and metric_prefix == 'line3d' else None
     for b, (src, dst) in enumerate(indices):
         target = targets[b]
         num_gt = len(target['lines3d'])
@@ -305,11 +382,14 @@ def _log_lifted_validation(criterion, postprocessor, outputs, targets, indices, 
             predicted = lifted[key].reshape(-1, 2, 3)
             error = criterion._aligned_lines3d_loss(predicted, gt)[0].sum()
             sums[i] += error
+            if per_image is not None and i == 0:
+                per_image[b] = error
             logger.update(**{f'loss_{name}_per_image_raw': error / max(num_gt, 1)})
     if utils.is_dist_avail_and_initialized():
         torch.distributed.all_reduce(sums)
     for i, (_, name) in enumerate(methods):
         logger.update(**{f'loss_{name}_raw': sums[i] / sums[2].clamp_min(utils.get_world_size())})
+    return per_image
 
 
 @torch.no_grad()
@@ -318,10 +398,28 @@ def evaluate(model, criterion, postprocessors, data_loader, device, output_dir, 
     criterion.eval()
 
     metric_logger = utils.MetricLogger(delimiter="  ")
+    dataset = getattr(data_loader, 'dataset', None)
+    sample_groups = getattr(dataset, 'validation_groups', {})
+    group_names = sorted(set(sample_groups.values()))
+    group_slots = {name: index for index, name in enumerate(group_names)}
+    group_totals = None
+    criterion_options = {}
+    if group_names:
+        group_totals = torch.zeros((len(group_names), 2), dtype=torch.float64, device=device)
+        criterion_options['record_validation_line3d'] = True
+        sampler = getattr(data_loader, 'sampler', None)
+        # DistributedSampler pads the end of its global index list. Count each real image once.
+        remaining_samples = (len(range(sampler.rank, len(dataset), sampler.num_replicas))
+                             if isinstance(sampler, torch.utils.data.DistributedSampler) else len(dataset))
    
     header = 'Test:'
     print_freq = args.print_freq
     for samples, targets in metric_logger.log_every(data_loader, print_freq, header):
+        if group_totals is not None:
+            real_targets = targets[:remaining_samples]
+            remaining_samples -= len(real_targets)
+            slots = [group_slots[sample_groups[target['image_path']]] for target in real_targets]
+            counts = [len(target['labels']) for target in real_targets]
         samples = samples.to(device)
         targets = _move_targets_to_device(targets, device)
 
@@ -329,13 +427,27 @@ def evaluate(model, criterion, postprocessors, data_loader, device, output_dir, 
         # keep training AMP enabled but compute validation loss in FP32.
         with torch.amp.autocast(str(device), enabled=False):
             outputs = model(samples, targets)
+            lifted_per_image = None
 
             if getattr(args, 'eval_lifted_lines3d', False):
                 indices = criterion.matcher(outputs, targets)
-                loss_dict = criterion(outputs, targets, indices=indices)
-                _log_lifted_validation(criterion, postprocessors, outputs, targets, indices, metric_logger)
+                loss_dict = criterion(outputs, targets, indices=indices, **criterion_options)
+                lifted_per_image = _log_lifted_validation(
+                    criterion, postprocessors, outputs, targets, indices, metric_logger,
+                    **criterion_options)
             else:
-                loss_dict = criterion(outputs, targets)
+                loss_dict = criterion(outputs, targets, **criterion_options)
+
+        if group_totals is not None:
+            per_image = getattr(criterion, 'validation_line3d_per_image', None)
+            if per_image is None:
+                per_image = lifted_per_image
+            if per_image is None:
+                raise ValueError('Grouped validation requires a global 3D line loss')
+            slots = torch.tensor(slots, dtype=torch.long, device=device)
+            counts = group_totals.new_tensor(counts)
+            totals = torch.stack((per_image[:len(slots)].to(group_totals), counts), dim=1)
+            group_totals.index_add_(0, slots, totals)
 
         # reduce losses over all GPUs for logging purposes
         loss_dict_reduced = utils.reduce_dict(loss_dict)
@@ -344,6 +456,7 @@ def evaluate(model, criterion, postprocessors, data_loader, device, output_dir, 
         _update_loss_weight_meters(metric_logger, criterion)
         if getattr(criterion, 'validation_metrics', {}):
             metric_logger.update(**utils.reduce_dict(criterion.validation_metrics))
+        _log_endpoint_order_metrics(criterion, metric_logger)
         if getattr(criterion, 'slope_metrics', {}):
             slope_stats = utils.reduce_dict(criterion.slope_metrics, average=False)
             count = int(slope_stats['slope_count'].item())
@@ -361,6 +474,14 @@ def evaluate(model, criterion, postprocessors, data_loader, device, output_dir, 
         
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
+    if group_totals is not None:
+        if utils.is_dist_avail_and_initialized():
+            torch.distributed.all_reduce(group_totals)
+        # Normalize over the target lines in the entire subgroup.
+        metric_logger.update(**{
+            f'loss_line3d_{name}_raw': error_sum / count
+            for name, (error_sum, count) in zip(group_names, group_totals.tolist()) if count
+        })
     print("Averaged stats:", metric_logger)
         
     stats = {k: meter.global_avg for k, meter in metric_logger.meters.items() if meter.count > 0}

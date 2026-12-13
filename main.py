@@ -5,9 +5,12 @@ import datetime
 import json
 import platform
 import random
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from bisect import bisect_right
 from pathlib import Path
 from collections import Counter
 import os
@@ -30,7 +33,7 @@ import util.misc as utils
 
 from datasets import build_dataset, LineEvaluator, BatchImageCollateFunction
 from datasets.loader import build_training_dataloader, dataloader_kwargs as _dataloader_kwargs
-from engine import get_amp_dtype, train_one_epoch, evaluate, test
+from engine import apply_training_loss_schedule, get_amp_dtype, train_one_epoch, evaluate, test
 
 from tensorboardX import SummaryWriter
 from warmup import LinearWarmup
@@ -324,6 +327,78 @@ def create(args, classname):
     return build_func(args)
 
 
+def _update_schedule_options(args):
+    eval_interval = getattr(args, 'eval_interval_updates', None)
+    if eval_interval is not None and (type(eval_interval) is not int or eval_interval < 1):
+        raise ValueError('eval_interval_updates must be a positive integer or None')
+    milestones = getattr(args, 'lr_drop_updates', None)
+    if type(milestones) is int:
+        milestones = [milestones]
+    if milestones is not None:
+        if not isinstance(milestones, (list, tuple)) or any(
+            type(update) is not int or update < 1 for update in milestones
+        ):
+            raise ValueError('lr_drop_updates must contain positive integers')
+        milestones = sorted(milestones)
+    resume_updates = getattr(args, 'resume_optimizer_updates', None)
+    if resume_updates is not None and (type(resume_updates) is not int or resume_updates < 0):
+        raise ValueError('resume_optimizer_updates must be a nonnegative integer or None')
+    return eval_interval, milestones, resume_updates
+
+
+def _update_lr_scheduler(optimizer, milestones, warmup_steps, optimizer_updates):
+    def lr_factor(updates):
+        warmup = min(1.0, (updates + 1) / warmup_steps) if warmup_steps else 1.0
+        return warmup * 0.1 ** bisect_right(milestones, updates)
+
+    for group in optimizer.param_groups:
+        group.setdefault('initial_lr', group['lr'])
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lr_factor, last_epoch=optimizer_updates - 1)
+
+
+def _training_rng_state(device):
+    return {
+        'python': random.getstate(),
+        'numpy': np.random.get_state(),
+        'torch': torch.get_rng_state(),
+        'cuda': torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
+    }
+
+
+def _restore_training_rng_state(state, device):
+    random.setstate(state['python'])
+    np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch'])
+    if device.type == 'cuda' and state['cuda'] is not None:
+        torch.cuda.set_rng_state(state['cuda'], device)
+
+
+def _write_training_checkpoint(state, output_dir, names):
+    # Publish only complete files and serialize the payload once for all aliases.
+    with tempfile.TemporaryDirectory(prefix='.checkpoint-', dir=output_dir) as temporary:
+        temporary = Path(temporary)
+        snapshot = temporary / 'snapshot.pth'
+        torch.save(state, snapshot)
+        for name in names:
+            alias = temporary / name
+            try:
+                os.link(snapshot, alias)
+            except OSError:
+                shutil.copyfile(snapshot, alias)
+            alias.replace(output_dir / name)
+
+
+def _update_validation_logged(output_dir, update):
+    log = output_dir / 'validation_updates.jsonl'
+    if log.is_file():
+        with log.open() as records:
+            for line in records:
+                if line.strip() and json.loads(line).get('optimizer_updates') == update:
+                    return True
+    return False
+
+
 def main(args):
     utils.init_distributed_mode(args)
     # load cfg file and update the args
@@ -345,6 +420,9 @@ def main(args):
     args.amp_dtype = args._cli_amp_dtype or config_amp_dtype
     del args._cli_amp_dtype
     get_amp_dtype(args)
+    eval_interval, update_milestones, resume_updates = _update_schedule_options(args)
+    if args.no_eval_during_train:
+        eval_interval = None
 
     config_tags = validate_tags(getattr(args, 'experiment_tags', []))
     cli_tags = validate_tags(getattr(args, '_cli_experiment_tags', []))
@@ -406,7 +484,11 @@ def main(args):
     param_dicts = get_optim_params(args.model_parameters, model_without_ddp)
     optimizer = torch.optim.AdamW(param_dicts, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay)
 
-    if args.eval:
+    evaluate_gt_lines = args.eval and args.modelname == 'MoGeGTLineDepth'
+    if evaluate_gt_lines:
+        dataset_val = build_dataset(image_set='val', args=args)
+        data_loader_val = build_training_dataloader(dataset_val, args, 'val')
+    elif args.eval:
         dataset_val = build_dataset(image_set='val', args=args)
         if args.distributed:
             sampler_val = DistributedSampler(dataset_val, shuffle=False)
@@ -430,11 +512,6 @@ def main(args):
         if not hasattr(sampler_train, 'set_epoch'):
             sampler_train = data_loader_train.sampler
 
-    # setup lr_drop_list
-    if isinstance(args.lr_drop_list , int):
-        args.lr_drop_list = [args.lr_drop_list]
-    lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=args.lr_drop_list, gamma=0.1)
-    warmup_scheduler = LinearWarmup(lr_scheduler, args.warmup_iters) if args.use_warmup else None
     amp_dtype = get_amp_dtype(args)
     scaler = torch.amp.GradScaler(
         str(device),
@@ -442,48 +519,188 @@ def main(args):
     )
 
     output_dir = Path(args.output_dir)
+    resumed_schedule = None
+    resumed_warmup = None
+    resumed_schedule_unit = 'epoch'
+    optimizer_updates = 0
+    batches_completed = 0
+    resumed_rng = None
+    boundary_rng = None
+    retry_validation_epoch = None
 
     if args.resume:
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)   
         model_without_ddp.load_state_dict(checkpoint['model'], strict=False)
 
         if not args.eval and 'optimizer' in checkpoint and 'lr_scheduler' in checkpoint and 'epoch' in checkpoint:
-            import copy
-            p_groups = copy.deepcopy(optimizer.param_groups)
+            configured_lrs = [group['lr'] for group in optimizer.param_groups]
             optimizer.load_state_dict(checkpoint['optimizer'])
-            for pg, pg_old in zip(optimizer.param_groups, p_groups):
-                pg['lr'] = pg_old['lr']
-                pg['initial_lr'] = pg_old['initial_lr']
-            lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
-
-            # todo: this is a hack for doing experiment that resume from checkpoint and also modify lr scheduler (e.g., decrease lr in advance).
-            args.override_resumed_lr_drop = True
-            if args.override_resumed_lr_drop:
-                print('Warning: (hack) args.override_resumed_lr_drop is set to True, so args.lr_drop would override lr_drop in resumed lr_scheduler.')
-                lr_scheduler.milestones = Counter(args.lr_drop_list)
-                lr_scheduler.base_lrs = list(map(lambda group: group['initial_lr'], optimizer.param_groups))
-            lr_scheduler.step(lr_scheduler.last_epoch)
-            if warmup_scheduler is not None:
-                warmup_state = checkpoint.get('warmup_scheduler')
-                if warmup_state is None:
-                    raise RuntimeError(
-                        'Cannot safely resume with use_warmup=True: checkpoint does not '
-                        'contain warmup_scheduler state.'
-                    )
-                warmup_scheduler.load_state_dict(warmup_state)
-                warmup_scheduler.apply_current_step()
+            for group, lr in zip(optimizer.param_groups, configured_lrs):
+                group['lr'] = group['initial_lr'] = lr
+            resumed_schedule = checkpoint['lr_scheduler']
+            resumed_warmup = checkpoint.get('warmup_scheduler')
+            resumed_schedule_unit = checkpoint.get('lr_schedule_unit', 'epoch')
+            args.start_epoch = checkpoint['epoch'] + 1
+            batches_completed = checkpoint.get('batches_completed', 0)
+            states = checkpoint.get('training_rng_by_rank')
+            if batches_completed:
+                args.start_epoch = checkpoint['epoch']
+                saved_args = checkpoint['args']
+                if (checkpoint['batches_per_epoch'] != len(data_loader_train)
+                        or len(states) != utils.get_world_size()
+                        or saved_args.seed != args.seed
+                        or saved_args.num_workers != args.num_workers
+                        or getattr(saved_args, 'batch_size_train', None) != getattr(args, 'batch_size_train', None)):
+                    raise ValueError('Mid-epoch resume requires the original training loader layout, '
+                                     'seed, worker count, and world size.')
+                resumed_rng = states[utils.get_rank()]
+            elif states is not None and len(states) == utils.get_world_size():
+                boundary_rng = states[utils.get_rank()]['current']
+            if resume_updates is not None:
+                optimizer_updates = resume_updates
+            elif 'optimizer_updates' in checkpoint:
+                optimizer_updates = checkpoint['optimizer_updates']
+            else:
+                optimizer_updates = (
+                    resumed_warmup['last_step'] if resumed_warmup is not None
+                    else args.start_epoch * len(data_loader_train)
+                )
+                print(f'Legacy checkpoint: inferred {optimizer_updates} prior optimizer updates. '
+                      'Set resume_optimizer_updates to supply an exact count.')
+            if (eval_interval is not None and checkpoint.get('pending_update_validation')
+                    and optimizer_updates == checkpoint['optimizer_updates']
+                    and Path(args.resume).resolve().parent == output_dir.resolve()):
+                retry_validation_epoch = checkpoint['epoch']
             scaler_state = checkpoint.get('scaler')
             if scaler.is_enabled() and scaler_state is not None:
                 scaler.load_state_dict(scaler_state)
             elif scaler.is_enabled() and scaler_state is None:
                 print('Warning: checkpoint has no AMP GradScaler state; using a fresh scaler.')
-            args.start_epoch = checkpoint['epoch'] + 1
+        del checkpoint
 
+    if evaluate_gt_lines:
+        evaluate(model, criterion, postprocessors, data_loader_val, device, args.output_dir, args=args)
+        return
     if args.eval:
         evaluator = LineEvaluator()
         test_stats = test(model, criterion, postprocessors, evaluator,
                         data_loader_val, device, args.output_dir, args=args)
         return
+
+    if update_milestones is not None:
+        lr_scheduler = _update_lr_scheduler(
+            optimizer, update_milestones, args.warmup_iters if args.use_warmup else 0,
+            optimizer_updates)
+        warmup_scheduler = None
+    else:
+        if isinstance(args.lr_drop_list, int):
+            args.lr_drop_list = [args.lr_drop_list]
+        lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(
+            optimizer, milestones=args.lr_drop_list, gamma=0.1)
+        warmup_scheduler = LinearWarmup(lr_scheduler, args.warmup_iters) if args.use_warmup else None
+        if resumed_schedule is not None:
+            if resumed_schedule_unit == 'epoch':
+                lr_scheduler.load_state_dict(resumed_schedule)
+                lr_scheduler.milestones = Counter(args.lr_drop_list)
+                lr_scheduler.base_lrs = [group['initial_lr'] for group in optimizer.param_groups]
+                lr_scheduler.step(lr_scheduler.last_epoch)
+            else:
+                lr_scheduler.step(args.start_epoch)
+            if warmup_scheduler is not None:
+                if resumed_warmup is not None:
+                    warmup_scheduler.load_state_dict(resumed_warmup)
+                elif resumed_schedule_unit == 'update':
+                    warmup_scheduler.last_step = optimizer_updates
+                else:
+                    raise RuntimeError('Cannot safely resume with use_warmup=True: '
+                                       'checkpoint does not contain warmup_scheduler state.')
+                warmup_scheduler.apply_current_step()
+
+    def track_optimizer_update(_optimizer, _args, _kwargs):
+        nonlocal optimizer_updates
+        # GradScaler skips AdamW.step on overflow, so skipped batches never reach this hook.
+        optimizer_updates += 1
+        if update_milestones is not None:
+            lr_scheduler.step()
+
+    update_hook = optimizer.register_step_post_hook(track_optimizer_update)
+    next_eval_update = ((optimizer_updates // eval_interval + 1) * eval_interval
+                        if eval_interval is not None else None)
+    save_checkpoints = bool(args.output_dir and not args.no_save_checkpoints)
+    epoch_rng = None
+
+    def save_checkpoint(epoch, names, *, batch_cursor=0, rng=None, before_validation=False,
+                        pending_update_validation=False):
+        if not save_checkpoints:
+            return
+        states = None
+        if rng is not None:
+            local_state = {'epoch_start': epoch_rng, 'current': rng}
+            if args.distributed:
+                states = [None] * utils.get_world_size() if utils.is_main_process() else None
+                torch.distributed.gather_object(local_state, object_gather_list=states, dst=0)
+            else:
+                states = [local_state]
+        if utils.is_main_process():
+            state = {
+                'model': model_without_ddp.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'lr_scheduler': lr_scheduler.state_dict(),
+                'lr_schedule_unit': 'update' if update_milestones is not None else 'epoch',
+                'warmup_scheduler': warmup_scheduler.state_dict() if warmup_scheduler is not None else None,
+                'scaler': scaler.state_dict() if scaler.is_enabled() else None,
+                'epoch': epoch,
+                'optimizer_updates': optimizer_updates,
+                'pending_update_validation': pending_update_validation,
+                'args': args,
+            }
+            if states is not None:
+                state['training_rng_by_rank'] = states
+            if batch_cursor:
+                state.update(batches_completed=batch_cursor, batches_per_epoch=len(data_loader_train))
+            _write_training_checkpoint(state, output_dir, [*names, 'checkpoint.pth'])
+        if args.distributed and before_validation:
+            torch.distributed.barrier()
+
+    def run_update_validation(epoch, checkpoint_name):
+        rng = _training_rng_state(device)
+        print(f'Validation after {optimizer_updates:,} optimizer updates (epoch {epoch})', flush=True)
+        optimizer.zero_grad(set_to_none=True)
+        validation_start = time.time()
+        try:
+            stats = evaluate(model, criterion, postprocessors, data_loader_val, device, args.output_dir, args=args)
+        finally:
+            _restore_training_rng_state(rng, device)
+            model.train()
+            criterion.train()
+        if utils.is_main_process():
+            for key, value in stats.items():
+                writer.add_scalar(f'Test/{key}', value, optimizer_updates)
+            if args.output_dir:
+                record = {
+                    **{f'test_{key}': value for key, value in stats.items()},
+                    'epoch': epoch,
+                    'optimizer_updates': optimizer_updates,
+                    'checkpoint': checkpoint_name,
+                    'validation_seconds': time.time() - validation_start,
+                }
+                with (output_dir / 'validation_updates.jsonl').open('a') as log:
+                    log.write(json.dumps(record) + '\n')
+
+    def save_update_checkpoint(epoch, batch_cursor, epoch_checkpoint_names=()):
+        checkpoint_name = None
+        if save_checkpoints:
+            checkpoint_name = f'checkpoint_update{optimizer_updates:09d}.pth'
+            save_checkpoint(epoch, [*epoch_checkpoint_names, checkpoint_name], batch_cursor=batch_cursor,
+                            rng=_training_rng_state(device), before_validation=True, pending_update_validation=True)
+            print(f'Saved {checkpoint_name}', flush=True)
+        return checkpoint_name
+
+    def validate_after_batch(epoch, batch_cursor):
+        nonlocal next_eval_update
+        if optimizer_updates >= next_eval_update and batch_cursor < len(data_loader_train):
+            run_update_validation(epoch, save_update_checkpoint(epoch, batch_cursor))
+            next_eval_update += eval_interval
 
     #try:
     #    print(stats(model_without_ddp, args))
@@ -492,38 +709,65 @@ def main(args):
 
     print("-"*41 + " Start training " + "-"*42)
     start_time = time.time()
+    if boundary_rng is not None:
+        _restore_training_rng_state(boundary_rng, device)
+    if retry_validation_epoch is not None:
+        # All ranks must agree before entering distributed evaluation.
+        logged = utils.is_main_process() and _update_validation_logged(output_dir, optimizer_updates)
+        if args.distributed:
+            flag = torch.tensor(int(logged), device=device)
+            torch.distributed.broadcast(flag, src=0)
+            logged = bool(flag.item())
+        if not logged:
+            if resumed_rng is not None:
+                _restore_training_rng_state(resumed_rng['current'], device)
+            apply_training_loss_schedule(args, criterion, optimizer_updates - 1)
+            run_update_validation(retry_validation_epoch, f'checkpoint_update{optimizer_updates:09d}.pth')
     for epoch in range(args.start_epoch, args.epochs):
         epoch_start_time = time.time()
         if hasattr(sampler_train, 'set_epoch'):
             sampler_train.set_epoch(epoch)
+        if resumed_rng is not None:
+            print(f'Resuming epoch {epoch} after {batches_completed:,} batches. '
+                  'Replaying the loader to restore its position.', flush=True)
+            epoch_rng = resumed_rng['epoch_start']
+            _restore_training_rng_state(epoch_rng, device)
+        elif eval_interval is not None and save_checkpoints:
+            epoch_rng = _training_rng_state(device)
+        first_batch = batches_completed
+
+        def finish_batch_replay():
+            _restore_training_rng_state(resumed_rng['current'], device)
+
         train_stats = train_one_epoch(
             model, criterion, data_loader_train, optimizer, device, epoch,
             args.clip_max_norm, lr_scheduler=lr_scheduler, warmup_scheduler=warmup_scheduler, 
-            writer=writer, args=args, scaler=scaler)
-        if warmup_scheduler is None or warmup_scheduler.finished():
-            lr_scheduler.step()
-        else:
-            print(warmup_scheduler.last_step)
+            writer=writer, args=args, scaler=scaler,
+            after_batch=validate_after_batch if eval_interval is not None else None,
+            first_batch=first_batch, finish_batch_replay=finish_batch_replay if first_batch else None,
+            get_optimizer_updates=(lambda: optimizer_updates)
+            if eval_interval is not None or update_milestones is not None else None)
+        batches_completed, resumed_rng = 0, None
+        if update_milestones is None:
+            if warmup_scheduler is None or warmup_scheduler.finished():
+                lr_scheduler.step()
+            else:
+                print(warmup_scheduler.last_step)
 
-        if args.output_dir and not args.no_save_checkpoints:
-            checkpoint_paths = [output_dir / 'checkpoint.pth']
-            # Periodic numbered checkpoints are optional on top of the rolling latest checkpoint.
-            if (epoch + 1) % args.save_checkpoint_interval == 0:
-                checkpoint_paths.append(output_dir / f'checkpoint{epoch:04}.pth')
-            for checkpoint_path in checkpoint_paths:
-                weights = {
-                    'model': model_without_ddp.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'lr_scheduler': lr_scheduler.state_dict(),
-                    'warmup_scheduler': warmup_scheduler.state_dict() if warmup_scheduler is not None else None,
-                    'scaler': scaler.state_dict() if scaler.is_enabled() else None,
-                    'epoch': epoch,
-                    'args': args,
-                }
-                utils.save_on_master(weights, checkpoint_path)
-                
+        epoch_checkpoint_names = []
+        if save_checkpoints and (epoch + 1) % args.save_checkpoint_interval == 0:
+            epoch_checkpoint_names.append(f'checkpoint{epoch:04}.pth')
+        epoch_validation = not args.no_eval_during_train and eval_interval is None
+        update_validation_due = eval_interval is not None and optimizer_updates >= next_eval_update
+        if update_validation_due:
+            # At the epoch boundary, the checkpoint also captures the epoch scheduler step.
+            update_checkpoint = save_update_checkpoint(epoch, 0, epoch_checkpoint_names)
+        else:
+            boundary_state = _training_rng_state(device) if save_checkpoints and eval_interval is not None else None
+            save_checkpoint(epoch, epoch_checkpoint_names, before_validation=epoch_validation, rng=boundary_state)
+
         test_stats = {}
-        if not args.no_eval_during_train:
+        if epoch_validation:
             test_stats = evaluate(
                 model, criterion, postprocessors, data_loader_val, device, args.output_dir, args=args
             )
@@ -536,8 +780,11 @@ def main(args):
                 **{f'train_{k}': v for k, v in train_stats.items()},
                 **{f'test_{k}': v for k, v in test_stats.items()},
                 'epoch': epoch,
+                'optimizer_updates': optimizer_updates,
                 'n_parameters': n_parameters
             }
+        if first_batch:
+            log_stats['batches_previously_completed'] = first_batch
 
         try:
             log_stats.update({'now_time': str(datetime.datetime.now())})
@@ -551,7 +798,12 @@ def main(args):
         if args.output_dir and utils.is_main_process():
             with (output_dir / "log.txt").open("a") as f:
                 f.write(json.dumps(log_stats) + "\n")
+        # Preserve the completed epoch's training metrics if validation is interrupted.
+        if update_validation_due:
+            run_update_validation(epoch, update_checkpoint)
+            next_eval_update += eval_interval
                 
+    update_hook.remove()
     writer.close()
 
     total_time = time.time() - start_time
