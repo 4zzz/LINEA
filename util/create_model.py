@@ -45,6 +45,9 @@ def update_model_args(model_args):
         model_args.line3d_pred_strategy = "direct"
     if str(getattr(model_args, "backbone", "")).startswith("HGNetv2"):
         model_args.pretrained = False
+    if getattr(model_args, 'backbone', None) == 'midas_swin2_base_384':
+        # The LINEA checkpoint already contains the complete fine-tuned encoder.
+        model_args.midas_pretrained = False
     # for safety output_dir is removed so training info is overwritten by dataset loader
     model_args.output_dir = None
 

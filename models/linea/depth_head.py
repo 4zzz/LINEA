@@ -211,7 +211,7 @@ def build_head(args):
 
 
 class MoGeGTLineDepth(nn.Module):
-    """Lift supplied image segments using MoGe's UV-conditioned feature pyramid."""
+    """Lift supplied image segments using a fine-to-coarse image feature pyramid."""
 
     def __init__(self, backbone, encoder, depth_head):
         super().__init__()
@@ -222,7 +222,6 @@ class MoGeGTLineDepth(nn.Module):
     def forward(self, images, targets=None, *, lines2d=None):
         if lines2d is None and (targets is None or any('lines' not in t for t in targets)):
             raise ValueError("MoGeGTLineDepth requires targets with 'lines' or explicit normalized lines2d")
-        # MoGeV2BB returns the neck outputs ordered from finest to coarsest.
         pyramid = self.backbone(images)['feat_maps']
         return self.depth_head(self.encoder(pyramid), targets, lines2d=lines2d)
 
@@ -233,14 +232,29 @@ class MoGeGTLineDepth(nn.Module):
 @MODULE_BUILD_FUNCS.registe_with_name(module_name='MoGeGTLineDepth')
 def build_moge_gt_line_depth(args):
     from .hybrid_encoder import build_feature_encoder
-    from .mogev2_backbone import build_mogev2_backbone
 
-    if args.num_feature_levels != 3 or not args.mogev2bb_use_neck:
-        raise ValueError('MoGeGTLineDepth requires a three-level MoGe neck')
-    if any(getattr(args, f'mogev2bb_use_{name}_head', False) for name in ('points', 'mask', 'normal', 'scale')):
-        raise ValueError('MoGeGTLineDepth uses only the sparse line-depth head')
-    backbone = build_mogev2_backbone(args)
-    channels = tuple(backbone.backbone.neck.out_channels)[::-1]
-    if len(channels) != 3 or tuple(args.in_channels_encoder) != channels:
-        raise ValueError(f'Set in_channels_encoder to the three fine-to-coarse neck widths {channels}')
+    name = getattr(args, 'backbone', 'mogev2bb')
+    if name == 'midas_swin2_base_384':
+        from .midas_swin_backbone import MidasSwinBackbone
+        if not args.mono3d_do_not_normalize_images:
+            raise ValueError('MiDaS expects RGB in [0,1]. Set mono3d_do_not_normalize_images=True')
+        backbone = MidasSwinBackbone(
+            pretrained=getattr(args, 'midas_pretrained', True),
+            checkpoint=getattr(args, 'midas_checkpoint', None),
+            gradient_checkpointing=getattr(args, 'midas_gradient_checkpointing', False),
+            input_pixels=getattr(args, 'midas_input_pixels', None),
+        )
+        channels = backbone.out_channels
+    elif name == 'mogev2bb':
+        from .mogev2_backbone import build_mogev2_backbone
+        if not args.mogev2bb_use_neck:
+            raise ValueError('MoGeGTLineDepth requires a three-level MoGe neck')
+        if any(getattr(args, f'mogev2bb_use_{name}_head', False) for name in ('points', 'mask', 'normal', 'scale')):
+            raise ValueError('MoGeGTLineDepth uses only the sparse line-depth head')
+        backbone = build_mogev2_backbone(args)
+        channels = tuple(backbone.backbone.neck.out_channels)[::-1]
+    else:
+        raise ValueError(f'Unsupported supplied-line depth backbone {name!r}')
+    if args.num_feature_levels != 3 or len(channels) != 3 or tuple(args.in_channels_encoder) != channels:
+        raise ValueError(f'Set num_feature_levels=3 and in_channels_encoder={channels}')
     return MoGeGTLineDepth(backbone, build_feature_encoder(args), build_head(args)), LINEAPostProcess()
