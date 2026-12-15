@@ -624,7 +624,7 @@ class LINEACriterion(nn.Module):
         return losses
 
     @torch.no_grad()
-    def _native_line3d_metric(self, outputs, targets, indices, num_boxes):
+    def _native_line3d_metric(self, outputs, targets, indices, num_boxes, *, endpoint_order=None):
         """Score final matches with the same alignment as a scene-scaling-disabled run."""
         total = outputs['pred_lines3d'].new_zeros(())
         for b, ((src, dst), target) in enumerate(zip(indices, targets)):
@@ -637,7 +637,8 @@ class LINEACriterion(nn.Module):
                 scale = self._joint_scale_for_lines(outputs, b)
             predicted = outputs['pred_lines3d'][b, src].reshape(-1, 2, 3)
             gt = target['lines3d'][dst].reshape(-1, 2, 3)
-            errors, _ = self._aligned_lines3d_loss(predicted, gt, fixed_scale=scale)
+            errors, _ = self._aligned_lines3d_loss(
+                predicted, gt, fixed_scale=scale, endpoint_order=endpoint_order)
             total = total + errors.sum()
         return total / num_boxes
 
@@ -1265,6 +1266,9 @@ class LINEACriterion(nn.Module):
             if self.line3d_use_scene_scale:
                 self.validation_metrics['loss_line3d_native_raw'] = self._native_line3d_metric(
                     outputs, targets, indices, num_boxes)
+                if self.line3d_endpoint_order == 'ordered':
+                    self.validation_metrics['loss_line3d_unordered_native_raw'] = self._native_line3d_metric(
+                        outputs, targets, indices, num_boxes, endpoint_order='unordered')
             if record_validation_line3d:
                 return self.get_loss(loss, outputs, targets, indices, num_boxes, record_validation_line3d=True)
         return self.get_loss(loss, outputs, targets, indices, num_boxes)

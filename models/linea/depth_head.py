@@ -17,13 +17,29 @@ from .linea_head import AttnTransformerDecoderLayer, LINEAPostProcess, MLP
 from .linea_utils import decode_line_depths, line_sine_embedding, unproject_line_endpoints
 
 
+def _centered_log_depths(raw, valid):
+    """Decode relative camera Z with geometric mean one over each image's valid endpoints."""
+    logits = raw.float()
+    if logits.shape[1] == 0:
+        return logits
+    valid = valid.unsqueeze(-1)
+    count = (2 * valid.sum(dim=1, keepdim=True)).clamp_min(1)
+    mean = logits.masked_fill(~valid, 0).sum(dim=(1, 2), keepdim=True) / count
+    centered = (logits - mean).masked_fill(~valid, 0)
+    # Only compress extreme log ranges. A common factor preserves the zero mean
+    # while keeping exp and downstream XYZ arithmetic in float32 range.
+    radius = centered.abs().amax(dim=(1, 2), keepdim=True)
+    return (centered / (radius / 30).clamp_min(1)).exp().masked_fill(~valid, 0)
+
+
 class DepthHead(nn.Module):
     """Estimate depth for supplied 2D segments on a multi-scale image feature pyramid."""
 
     def __init__(self, d_model=256, nhead=8, num_decoder_layers=6, dim_feedforward=2048,
                  dropout=0.0, activation="relu", dec_n_points=4, eval_idx=-1,
                  num_feature_levels=3, line_depth_parameterization='endpoints',
-                 value_projection='per_layer'):
+                 value_projection='per_layer', query_init='coordinates', aux_loss=False,
+                 iterative_refinement=False):
         super().__init__()
         if d_model % 4:
             raise ValueError('Endpoint sine encoding requires d_model divisible by 4')
@@ -31,13 +47,17 @@ class DepthHead(nn.Module):
             raise ValueError('eval_idx must select one of the decoder layers')
         if num_feature_levels < 1:
             raise ValueError('DepthHead needs at least one feature level')
-        if line_depth_parameterization not in ('endpoints', 'midpoint_inverse_depth_slope'):
+        if line_depth_parameterization not in ('endpoints', 'centered_log_endpoints', 'midpoint_inverse_depth_slope'):
             raise ValueError(f'Unknown line_depth_parameterization: {line_depth_parameterization!r}')
+        if query_init not in ('coordinates', 'endpoint_midpoint_features'):
+            raise ValueError(f'Unknown depth_head_query_init: {query_init!r}')
         if value_projection not in ('per_layer', 'shared', 'identity'):
             raise ValueError(f'Unknown depth_head_value_projection: {value_projection!r}')
 
         self.num_feature_levels = num_feature_levels
         self.eval_idx = eval_idx % num_decoder_layers
+        self.aux_loss = aux_loss
+        self.iterative_refinement = iterative_refinement
         self.line_depth_parameterization = line_depth_parameterization
         self.nhead = nhead
         self.value_projection = value_projection
@@ -57,7 +77,10 @@ class DepthHead(nn.Module):
             )
             for _ in range(num_decoder_layers)
         ])
-        self.depth_head = MLP(d_model, d_model, 2, 2)
+        depth_input_dim = d_model + 2 if iterative_refinement else d_model
+        self.depth_head = MLP(depth_input_dim, d_model, 2, 2)
+        self.appearance_embed = (MLP(3 * d_model, d_model, d_model, 2)
+                                 if query_init == 'endpoint_midpoint_features' else None)
 
     def forward(self, feat_levels, targets=None, *, lines2d=None):
         """Use targets[b]['lines'] or pass detector segments explicitly via lines2d.
@@ -70,6 +93,10 @@ class DepthHead(nn.Module):
         line_valid_mask [B, Q] in input order, padded to the largest line count Q.
         Providing camera_K and size=(H, W) in the targets also returns camera-space
         pred_lines3d [B, Q, 6]. Explicit detector lines take precedence over GT lines.
+        With aux_loss enabled, training also returns one prediction dictionary per
+        intermediate layer in aux_outputs, using the same depth MLP at every layer.
+        Iterative refinement adds a correction to the previous detached pair of
+        logits. The decoder query itself remains connected across layers.
         """
         if len(feat_levels) != self.num_feature_levels:
             raise ValueError(f'Expected {self.num_feature_levels} feature levels')
@@ -106,23 +133,60 @@ class DepthHead(nn.Module):
             memory = torch.cat([f.flatten(2).transpose(1, 2) for f in feat_levels], dim=1)
             if self.shared_value_proj is not None:
                 memory = split_deformable_values(self.shared_value_proj(memory), spatial_shapes, self.nhead)
-        queries = self.query_embed(lines).transpose(0, 1)
-        positions = self.position_embed(line_sine_embedding(lines, channels).to(lines.dtype)).transpose(0, 1)
         midpoints = (lines[..., :2] + lines[..., 2:]) * 0.5
+        queries = self.query_embed(lines)
+        if self.appearance_embed is not None:
+            # [B,Q,3,2], in the same normalized canvas coordinates as cross-attention.
+            locations = torch.stack((lines[..., :2], midpoints, lines[..., 2:]), dim=2)
+            finest = feat_levels[0]
+            if finest.dtype in (torch.float16, torch.bfloat16):
+                finest = finest.float()
+            samples = F.grid_sample(finest, (2 * locations - 1).to(finest.dtype),
+                                    mode='bilinear', padding_mode='border', align_corners=False)
+            appearance = samples.permute(0, 2, 3, 1).flatten(2)  # [B,Q,3*C]
+            queries = queries + self.appearance_embed(appearance.to(queries.dtype))
+        queries = queries.transpose(0, 1)
+        positions = self.position_embed(line_sine_embedding(lines, channels).to(lines.dtype)).transpose(0, 1)
         references = midpoints.transpose(0, 1).unsqueeze(2)  # [Q, B, 1, 2], shared across levels
+        lines = lines[:, :num_queries]
+        aux_outputs = []
+        return_aux = self.training and self.aux_loss
+        last_layer = len(self.layers) - 1 if self.training else self.eval_idx
+        if self.iterative_refinement:
+            state = lines.new_zeros((*valid.shape, 2), dtype=torch.float32)
         for index, layer in enumerate(self.layers):
             queries = layer(queries, positions, references, memory, spatial_shapes, query_padding_mask=padding)
-            if not self.training and index == self.eval_idx:
+            if index != last_layer and not (self.iterative_refinement or return_aux):
+                continue
+            features = queries.transpose(0, 1)[:, :num_queries]
+            if self.iterative_refinement:
+                # Refine in unconstrained parameter space, before softplus, exp or
+                # the slope bound. Accumulate in FP32 even under mixed precision.
+                previous = state.detach()
+                update = self.depth_head(torch.cat((features, previous.to(features.dtype)), dim=-1))
+                state = previous + update.float()
+            else:
+                state = self.depth_head(features)
+            if index == last_layer:
                 break
+            if return_aux:
+                aux_outputs.append(self._predict(state, lines, valid, targets))
 
-        raw = self.depth_head(queries.transpose(0, 1)[:, :num_queries])
-        depths = decode_line_depths(raw, self.line_depth_parameterization).masked_fill(~valid[..., None], 0)
-        lines = lines[:, :num_queries]
+        out = self._predict(state, lines, valid, targets)
+        if aux_outputs:
+            out['aux_outputs'] = aux_outputs
+        return out
+
+    def _predict(self, raw, lines, valid, targets):
+        if self.line_depth_parameterization == 'centered_log_endpoints':
+            depths = _centered_log_depths(raw, valid)
+        else:
+            depths = decode_line_depths(raw, self.line_depth_parameterization).masked_fill(~valid[..., None], 0)
         out = {'pred_lines': lines, 'pred_line_depths': depths, 'line_valid_mask': valid}
         if targets is not None and any('camera_K' in t for t in targets):
             if not all('camera_K' in t and 'size' in t for t in targets):
                 raise ValueError('Camera-space predictions require camera_K and size for every image')
-            with torch.autocast(device_type=device.type, enabled=False):
+            with torch.autocast(device_type=lines.device.type, enabled=False):
                 out['pred_lines3d'] = unproject_line_endpoints(lines.float(), depths.float(), targets)
         return out
 
@@ -135,6 +199,9 @@ def build_head(args):
         eval_idx=getattr(args, 'eval_idx', -1),
         line_depth_parameterization=getattr(args, 'line_depth_parameterization', 'endpoints'),
         value_projection=getattr(args, 'depth_head_value_projection', 'per_layer'),
+        query_init=getattr(args, 'depth_head_query_init', 'coordinates'),
+        aux_loss=getattr(args, 'aux_loss', False),
+        iterative_refinement=getattr(args, 'depth_head_iterative_refinement', False),
     )
     if getattr(args, 'line_branch_gradient_checkpointing', False):
         from ..moge.utils.checkpointing import wrap_module_with_gradient_checkpointing
