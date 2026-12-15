@@ -7,6 +7,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datasets import build_dataset
+from datasets.lazy_annotations import cache_crop_centers
 from util.slconfig import SLConfig
 
 
@@ -14,6 +15,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-c', '--config', required=True)
     parser.add_argument('--workers', type=int, default=None)
+    parser.add_argument('--cache-crop-centers', action='store_true',
+                        help='Precompute camera centres so the resize/crop sampler skips annotation reads')
     args = parser.parse_args()
     settings = argparse.Namespace(**SLConfig.fromfile(args.config)._cfg_dict.to_dict())
     settings.mono3d_lazy_annotations = True
@@ -24,6 +27,9 @@ def main():
     dataset = build_dataset('test', settings, write_dataset_info=False)
     print(f'INDEX_READY: {dataset.annotation_index_path}; eligible samples={len(dataset):,}; '
           f'elapsed={time.monotonic()-started:.1f}s', flush=True)
+    if args.cache_crop_centers:
+        path = cache_crop_centers(dataset)
+        print(f'CROP_CENTERS_READY: {path}; elapsed={time.monotonic()-started:.1f}s', flush=True)
 
 
 if __name__ == '__main__':

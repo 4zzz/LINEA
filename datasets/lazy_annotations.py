@@ -1,6 +1,6 @@
 """Shared, atomic metadata/eligibility index and worker-local annotation readers.
 
-Only paths, source records, image sizes and sample eligibility are cached.
+Only paths, source records, image sizes, eligibility and optional crop centres are cached.
 Targets are materialized on demand, never retained for the whole dataset.
 """
 from collections import OrderedDict
@@ -309,6 +309,25 @@ class LazyEntries(Sequence):
     def __len__(self):
         return len(self.ids)
 
+    def load_crop_centers(self):
+        """Select this split's camera centres from the optional, index-specific cache."""
+        path = self.path.with_suffix('.crop_centers.npy')
+        try:
+            if path.stat().st_mtime_ns < self.path.stat().st_mtime_ns:
+                return None
+            centers = np.load(path, mmap_mode='r', allow_pickle=False)
+        except (OSError, EOFError, ValueError):
+            # Missing or incomplete cache: resolve cameras on first use as usual.
+            return None
+        if centers.ndim != 2 or centers.shape[1] != 2 or centers.dtype != np.float64:
+            return None
+        if len(self) and self.ids[-1] >= len(centers):
+            return None
+        selected = centers[self.ids]
+        if not ((selected > 0) & (selected < self.image_sizes)).all():
+            return None
+        return selected
+
     def __getstate__(self):
         return {**self.__dict__, '_connection': None, '_pid': None}
 
@@ -334,6 +353,28 @@ class LazyEntries(Sequence):
             'SELECT scene,name,record,width,height FROM samples WHERE id=?', (row_id,)).fetchone()
         return {'sample_id': index % len(self), 'image_path': str(Path(self.sources[scene]['images_dir']) / name),
                 'image_size': (width, height), 'annotation_source': scene, 'annotation_record': locator}
+
+
+def cache_crop_centers(dataset):
+    """Prepare all eligible cameras once, without changing a live SQLite index."""
+    from .batch_crop import camera_crop_center
+
+    entries = dataset.entries
+    if not isinstance(entries, LazyEntries) or dataset.split != 'test':
+        raise ValueError('Crop centres require the full lazy test split')
+    path = entries.path.with_suffix('.crop_centers.npy')
+    # SQLite IDs are one-based and can have gaps after eligibility filtering.
+    centers = np.full((int(entries.ids[-1]) + 1 if len(entries) else 0, 2), np.nan)
+    for i, row_id in enumerate(entries.ids):
+        centers[row_id] = camera_crop_center(entries.image_sizes[i], dataset.get_image_camera_K(i))
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as file:
+            np.save(file, centers, allow_pickle=False)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return path
 
 
 def initialize_lazy_dataset(dataset, root, cache_dir, workers, max_open, require_cache, experiment_dir):

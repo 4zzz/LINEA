@@ -87,6 +87,8 @@ class ResizeCropBatchSampler(Sampler):
                                else math.sqrt(pixel_range[1] * max(aspect_range[1], 1 / aspect_range[0])))
         self.max_upscale, self.seed, self.epoch = max_upscale, seed, 0
         self._crop_centers = {}
+        self._indexed_centers = (dataset.entries.load_crop_centers()
+                                 if hasattr(dataset.entries, 'load_crop_centers') else None)
         # Read cached image headers, never decode images in the sampler.
         if hasattr(dataset.entries, 'image_sizes'):
             self.image_sizes = dataset.entries.image_sizes
@@ -110,6 +112,8 @@ class ResizeCropBatchSampler(Sampler):
         return round(math.log2(width / height) * 2), math.floor(math.log2(resolution / 128) * 2)
 
     def _crop_center(self, index):
+        if self._indexed_centers is not None:
+            return self._indexed_centers[index]
         # Read only this batch's calibration on first use, retaining two scalars
         # per image. Lazy annotations never need a full startup scan for cropping.
         if index not in self._crop_centers:
