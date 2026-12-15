@@ -200,6 +200,24 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --master_port=7777 --nproc_per_node=4 main
 </details>
 
 <details>
+<summary> Keeping the latest and best training checkpoints </summary>
+
+Set `checkpoint_best_metric = 'test_loss_line3d_raw'` in the training config, or pass
+`--options checkpoint_best_metric=test_loss_line3d_raw`. Choose a validation loss
+from the run's log, such as `test_loss_raw` for the total raw loss.
+
+In this mode, training rolls `checkpoint.pth` at each epoch boundary and before
+update-based validation. A strictly lower finite validation loss replaces
+`checkpoint_best.pth`. Both files support `--resume`. The best checkpoint stores
+the metric name and value under `best_validation`, along with its epoch and optimizer
+update. Resuming in the same output directory continues comparing against that best.
+With validation disabled, training saves only the latest checkpoint.
+When switching an existing run to this mode, best tracking begins with its first
+validation under the new setting. Previously archived checkpoints stay on disk.
+
+</details>
+
+<details>
 <summary> Customizing Input Size </summary>
 
 If you'd like to train **LINEA-L** on Wireframe with an input size of 320x320 (we only support square shapes):

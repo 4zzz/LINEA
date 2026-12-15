@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import json
+import math
 import platform
 import random
 import shutil
@@ -127,7 +128,7 @@ def _json_safe(value):
     return str(value)
 
 
-def _git_metadata():
+def _git_metadata(untracked_pathspecs=None):
     repository_root = git_repository_root(Path(__file__).resolve().parent)
     metadata = {'name': CODEBASE_NAME}
     commands = {
@@ -142,9 +143,16 @@ def _git_metadata():
     metadata['untracked_diff_binary'] = None
     if repository_root is None:
         return metadata
+    untracked_command = ['git', 'ls-files', '--others', '--exclude-standard']
+    if untracked_pathspecs is not None:
+        if (not isinstance(untracked_pathspecs, (list, tuple)) or not untracked_pathspecs
+                or not all(isinstance(item, str) and item for item in untracked_pathspecs)):
+            raise ValueError('snapshot_untracked_pathspecs must be a non-empty list of Git pathspecs')
+        untracked_command.extend(['--', *untracked_pathspecs])
+        metadata['untracked_pathspecs'] = untracked_pathspecs
     try:
         untracked_output = subprocess.check_output(
-            ['git', 'ls-files', '--others', '--exclude-standard'],
+            untracked_command,
             cwd=repository_root,
             text=True,
             stderr=subprocess.DEVNULL,
@@ -304,7 +312,7 @@ def save_run_metadata(args):
         json.dump(effective_config, f, indent=2, sort_keys=True)
 
     with open(output_dir / 'codebase.json', 'w') as f:
-        json.dump(_git_metadata(), f, indent=2, sort_keys=True)
+        json.dump(_git_metadata(getattr(args, 'snapshot_untracked_pathspecs', None)), f, indent=2, sort_keys=True)
     (output_dir / 'codebase_name.txt').write_text(CODEBASE_NAME + '\n', encoding='utf-8')
 
     with open(output_dir / 'machine.json', 'w') as f:
@@ -389,14 +397,50 @@ def _write_training_checkpoint(state, output_dir, names):
             alias.replace(output_dir / name)
 
 
-def _update_validation_logged(output_dir, update):
-    log = output_dir / 'validation_updates.jsonl'
+def _validation_logged(log, update, epoch, metric=None):
     if log.is_file():
         with log.open() as records:
             for line in records:
-                if line.strip() and json.loads(line).get('optimizer_updates') == update:
+                record = json.loads(line) if line.strip() else {}
+                if (record.get('optimizer_updates') == update and record.get('epoch') == epoch
+                        and (metric is None or metric in record)):
                     return True
     return False
+
+
+class _BestValidationCheckpoint:
+    def __init__(self, output_dir, metric):
+        if not isinstance(metric, str) or not metric.removeprefix('test_').strip():
+            raise ValueError('checkpoint_best_metric must name a validation loss')
+        self.key = metric.removeprefix('test_')
+        self.output_dir = output_dir
+        self.path = output_dir / 'checkpoint_best.pth'
+        self.value = math.inf
+        if self.path.is_file():
+            best = torch.load(self.path, mmap=True, map_location='cpu', weights_only=False)['best_validation']
+            if best['metric'] != self.key:
+                raise ValueError(f'{self.path} tracks {best["metric"]!r}. Use a separate output directory '
+                                 f'to track {self.key!r}.')
+            self.value = best['value']
+
+    def consider(self, stats, source):
+        if self.key not in stats:
+            raise ValueError(f'Unknown checkpoint_best_metric {self.key!r}. '
+                             f'Available validation metrics: {", ".join(sorted(stats))}')
+        value = float(stats[self.key])
+        if not math.isfinite(value) or value >= self.value:
+            return
+        # Use the exact pre-validation snapshot, including optimizer and mid-epoch replay state.
+        state = torch.load(source, mmap=True, map_location='cpu', weights_only=False)
+        state['best_validation'] = {'metric': self.key, 'value': value}
+        names = [self.path.name]
+        latest = self.output_dir / 'checkpoint.pth'
+        if latest.exists() and source.samefile(latest):
+            names.append(latest.name)  # Share storage when latest is also best.
+        _write_training_checkpoint(state, self.output_dir, names)
+        self.value = value
+        print(f'Saved {self.path.name} at epoch {state["epoch"]}, update {state["optimizer_updates"]}: '
+              f'test_{self.key}={value:.6g}', flush=True)
 
 
 def main(args):
@@ -527,6 +571,9 @@ def main(args):
     resumed_rng = None
     boundary_rng = None
     retry_validation_epoch = None
+    retry_epoch_stats = None
+    last_schedule_step = None
+    best_metric = getattr(args, 'checkpoint_best_metric', None)
 
     if args.resume:
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)   
@@ -571,6 +618,12 @@ def main(args):
                     and optimizer_updates == checkpoint['optimizer_updates']
                     and Path(args.resume).resolve().parent == output_dir.resolve()):
                 retry_validation_epoch = checkpoint['epoch']
+            elif (best_metric is not None and eval_interval is None and not args.no_eval_during_train
+                  and 'pending_epoch_stats' in checkpoint and optimizer_updates == checkpoint['optimizer_updates']
+                  and Path(args.resume).resolve().parent == output_dir.resolve()):
+                retry_validation_epoch = checkpoint['epoch']
+                retry_epoch_stats = checkpoint['pending_epoch_stats']
+                last_schedule_step = checkpoint['validation_schedule_step']
             scaler_state = checkpoint.get('scaler')
             if scaler.is_enabled() and scaler_state is not None:
                 scaler.load_state_dict(scaler_state)
@@ -627,10 +680,17 @@ def main(args):
     next_eval_update = ((optimizer_updates // eval_interval + 1) * eval_interval
                         if eval_interval is not None else None)
     save_checkpoints = bool(args.output_dir and not args.no_save_checkpoints)
+    best_only = best_metric is not None and save_checkpoints
+    best = _BestValidationCheckpoint(output_dir, best_metric) if best_only and utils.is_main_process() else None
     epoch_rng = None
 
+    def get_training_update():
+        nonlocal last_schedule_step
+        last_schedule_step = optimizer_updates
+        return optimizer_updates
+
     def save_checkpoint(epoch, names, *, batch_cursor=0, rng=None, before_validation=False,
-                        pending_update_validation=False):
+                        pending_update_validation=False, pending_epoch_stats=None):
         if not save_checkpoints:
             return
         states = None
@@ -658,40 +718,52 @@ def main(args):
                 state['training_rng_by_rank'] = states
             if batch_cursor:
                 state.update(batches_completed=batch_cursor, batches_per_epoch=len(data_loader_train))
+            if pending_epoch_stats is not None:
+                state['pending_epoch_stats'] = pending_epoch_stats
+                state['validation_schedule_step'] = (last_schedule_step if update_milestones is not None
+                                                     else (epoch + 1) * len(data_loader_train) - 1)
             _write_training_checkpoint(state, output_dir, [*names, 'checkpoint.pth'])
         if args.distributed and before_validation:
             torch.distributed.barrier()
 
-    def run_update_validation(epoch, checkpoint_name):
-        rng = _training_rng_state(device)
-        print(f'Validation after {optimizer_updates:,} optimizer updates (epoch {epoch})', flush=True)
-        optimizer.zero_grad(set_to_none=True)
-        validation_start = time.time()
+    def validate_checkpoint(source, log_step):
+        rng = _training_rng_state(device) if eval_interval is not None or best_only else None
         try:
             stats = evaluate(model, criterion, postprocessors, data_loader_val, device, args.output_dir, args=args)
         finally:
-            _restore_training_rng_state(rng, device)
-            model.train()
-            criterion.train()
+            if rng is not None:
+                _restore_training_rng_state(rng, device)
+                model.train()
+                criterion.train()
         if utils.is_main_process():
+            if best is not None:
+                best.consider(stats, source)
             for key, value in stats.items():
-                writer.add_scalar(f'Test/{key}', value, optimizer_updates)
-            if args.output_dir:
-                record = {
-                    **{f'test_{key}': value for key, value in stats.items()},
-                    'epoch': epoch,
-                    'optimizer_updates': optimizer_updates,
-                    'checkpoint': checkpoint_name,
-                    'validation_seconds': time.time() - validation_start,
-                }
-                with (output_dir / 'validation_updates.jsonl').open('a') as log:
-                    log.write(json.dumps(record) + '\n')
+                writer.add_scalar(f'Test/{key}', value, log_step)
+        return stats
+
+    def run_update_validation(epoch, checkpoint_name):
+        print(f'Validation after {optimizer_updates:,} optimizer updates (epoch {epoch})', flush=True)
+        optimizer.zero_grad(set_to_none=True)
+        validation_start = time.time()
+        stats = validate_checkpoint(output_dir / checkpoint_name if checkpoint_name else None, optimizer_updates)
+        if utils.is_main_process() and args.output_dir:
+            record = {
+                **{f'test_{key}': value for key, value in stats.items()},
+                'epoch': epoch,
+                'optimizer_updates': optimizer_updates,
+                'checkpoint': checkpoint_name,
+                'validation_seconds': time.time() - validation_start,
+            }
+            with (output_dir / 'validation_updates.jsonl').open('a') as log:
+                log.write(json.dumps(record) + '\n')
 
     def save_update_checkpoint(epoch, batch_cursor, epoch_checkpoint_names=()):
         checkpoint_name = None
         if save_checkpoints:
-            checkpoint_name = f'checkpoint_update{optimizer_updates:09d}.pth'
-            save_checkpoint(epoch, [*epoch_checkpoint_names, checkpoint_name], batch_cursor=batch_cursor,
+            checkpoint_name = 'checkpoint.pth' if best_only else f'checkpoint_update{optimizer_updates:09d}.pth'
+            names = [] if best_only else [*epoch_checkpoint_names, checkpoint_name]
+            save_checkpoint(epoch, names, batch_cursor=batch_cursor,
                             rng=_training_rng_state(device), before_validation=True, pending_update_validation=True)
             print(f'Saved {checkpoint_name}', flush=True)
         return checkpoint_name
@@ -713,7 +785,12 @@ def main(args):
         _restore_training_rng_state(boundary_rng, device)
     if retry_validation_epoch is not None:
         # All ranks must agree before entering distributed evaluation.
-        logged = utils.is_main_process() and _update_validation_logged(output_dir, optimizer_updates)
+        if retry_epoch_stats is not None:
+            logged = utils.is_main_process() and _validation_logged(
+                output_dir / 'log.txt', optimizer_updates, retry_validation_epoch, 'test_' + best_metric.removeprefix('test_'))
+        else:
+            logged = utils.is_main_process() and _validation_logged(
+                output_dir / 'validation_updates.jsonl', optimizer_updates, retry_validation_epoch)
         if args.distributed:
             flag = torch.tensor(int(logged), device=device)
             torch.distributed.broadcast(flag, src=0)
@@ -721,8 +798,17 @@ def main(args):
         if not logged:
             if resumed_rng is not None:
                 _restore_training_rng_state(resumed_rng['current'], device)
-            apply_training_loss_schedule(args, criterion, optimizer_updates - 1)
-            run_update_validation(retry_validation_epoch, f'checkpoint_update{optimizer_updates:09d}.pth')
+            apply_training_loss_schedule(args, criterion, last_schedule_step if retry_epoch_stats is not None
+                                         else optimizer_updates - 1)
+            if retry_epoch_stats is None:
+                name = Path(args.resume).name if best_only else f'checkpoint_update{optimizer_updates:09d}.pth'
+                run_update_validation(retry_validation_epoch, name)
+            else:
+                stats = validate_checkpoint(Path(args.resume), retry_validation_epoch)
+                if utils.is_main_process():
+                    retry_epoch_stats.update({f'test_{key}': value for key, value in stats.items()})
+                    with (output_dir / 'log.txt').open('a') as log:
+                        log.write(json.dumps(retry_epoch_stats) + '\n')
     for epoch in range(args.start_epoch, args.epochs):
         epoch_start_time = time.time()
         if hasattr(sampler_train, 'set_epoch'):
@@ -745,7 +831,7 @@ def main(args):
             writer=writer, args=args, scaler=scaler,
             after_batch=validate_after_batch if eval_interval is not None else None,
             first_batch=first_batch, finish_batch_replay=finish_batch_replay if first_batch else None,
-            get_optimizer_updates=(lambda: optimizer_updates)
+            get_optimizer_updates=get_training_update
             if eval_interval is not None or update_milestones is not None else None)
         batches_completed, resumed_rng = 0, None
         if update_milestones is None:
@@ -755,36 +841,28 @@ def main(args):
                 print(warmup_scheduler.last_step)
 
         epoch_checkpoint_names = []
-        if save_checkpoints and (epoch + 1) % args.save_checkpoint_interval == 0:
+        if save_checkpoints and not best_only and (epoch + 1) % args.save_checkpoint_interval == 0:
             epoch_checkpoint_names.append(f'checkpoint{epoch:04}.pth')
         epoch_validation = not args.no_eval_during_train and eval_interval is None
+        log_stats = {
+            **{f'train_{k}': v for k, v in train_stats.items()},
+            'epoch': epoch, 'optimizer_updates': optimizer_updates, 'n_parameters': n_parameters,
+        }
+        if first_batch:
+            log_stats['batches_previously_completed'] = first_batch
         update_validation_due = eval_interval is not None and optimizer_updates >= next_eval_update
         if update_validation_due:
             # At the epoch boundary, the checkpoint also captures the epoch scheduler step.
             update_checkpoint = save_update_checkpoint(epoch, 0, epoch_checkpoint_names)
         else:
-            boundary_state = _training_rng_state(device) if save_checkpoints and eval_interval is not None else None
-            save_checkpoint(epoch, epoch_checkpoint_names, before_validation=epoch_validation, rng=boundary_state)
+            pending_stats = log_stats if best_only and epoch_validation else None
+            boundary_state = _training_rng_state(device) if save_checkpoints and (
+                eval_interval is not None or pending_stats is not None) else None
+            save_checkpoint(epoch, epoch_checkpoint_names, before_validation=epoch_validation, rng=boundary_state,
+                            pending_epoch_stats=pending_stats)
 
-        test_stats = {}
-        if epoch_validation:
-            test_stats = evaluate(
-                model, criterion, postprocessors, data_loader_val, device, args.output_dir, args=args
-            )
-
-        if utils.is_main_process():
-            for k in test_stats:
-                writer.add_scalar(f'Test/{k}'.format(k), test_stats[k], epoch)
-            
-        log_stats = {
-                **{f'train_{k}': v for k, v in train_stats.items()},
-                **{f'test_{k}': v for k, v in test_stats.items()},
-                'epoch': epoch,
-                'optimizer_updates': optimizer_updates,
-                'n_parameters': n_parameters
-            }
-        if first_batch:
-            log_stats['batches_previously_completed'] = first_batch
+        test_stats = validate_checkpoint(output_dir / 'checkpoint.pth', epoch) if epoch_validation else {}
+        log_stats.update({f'test_{k}': v for k, v in test_stats.items()})
 
         try:
             log_stats.update({'now_time': str(datetime.datetime.now())})
