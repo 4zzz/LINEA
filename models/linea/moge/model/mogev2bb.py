@@ -217,6 +217,24 @@ class MoGeV2BB(nn.Module):
             raise ValueError(f"Invalid remap output type: {self.remap_output}")
         return points
     
+    def neck_features(self, features, aspect_ratio, dtype):
+        base_h, base_w = features.shape[-2:]
+        batch_size = features.shape[0]
+        device = features.device
+        features = [features] + [None] * (self.neck_num_levels - 1)
+
+        # Concat UVs for aspect ratio input
+        for level in range(self.neck_num_levels):
+            uv = normalized_view_plane_uv(width=base_w * 2 ** level, height=base_h * 2 ** level, aspect_ratio=aspect_ratio, dtype=dtype, device=device)
+            uv = uv.permute(2, 0, 1).unsqueeze(0).expand(batch_size, -1, -1, -1)
+            if features[level] is None:
+                features[level] = uv
+            else:
+                features[level] = torch.concat([features[level], uv], dim=1)
+
+        # Shared neck
+        return self.neck(features)
+
     def forward(self, image, num_tokens: Union[int, torch.LongTensor]=1200, *, return_encoder_features=False):
         batch_size, _, img_h, img_w = image.shape
         device, dtype = image.device, image.dtype
@@ -239,19 +257,7 @@ class MoGeV2BB(nn.Module):
             output['feat_maps'] = [features]
             return output
 
-        features = [features] + [None] * (self.neck_num_levels - 1)
-
-        # Concat UVs for aspect ratio input
-        for level in range(self.neck_num_levels):
-            uv = normalized_view_plane_uv(width=base_w * 2 ** level, height=base_h * 2 ** level, aspect_ratio=aspect_ratio, dtype=dtype, device=device)
-            uv = uv.permute(2, 0, 1).unsqueeze(0).expand(batch_size, -1, -1, -1)
-            if features[level] is None:
-                features[level] = uv
-            else:
-                features[level] = torch.concat([features[level], uv], dim=1)
-
-        # Shared neck
-        features = self.neck(features)
+        features = self.neck_features(features, aspect_ratio, dtype)
 
         # Heads decoding
         points, normal, mask = (getattr(self, head)(features)[-1] if hasattr(self, head) else None for head in ['points_head', 'normal_head', 'mask_head'])

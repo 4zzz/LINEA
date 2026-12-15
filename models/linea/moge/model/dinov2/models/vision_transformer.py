@@ -281,7 +281,6 @@ class DinoVisionTransformer(nn.Module):
         }
 
     def _get_intermediate_layers_not_chunked(self, x, n=1):
-        x = self.prepare_tokens_with_masks(x)
         # If n is an int, take the n last blocks. If it's a list, take them
         output, total_block_len = [], len(self.blocks)
         blocks_to_take = range(total_block_len - n, total_block_len) if isinstance(n, int) else n
@@ -293,7 +292,6 @@ class DinoVisionTransformer(nn.Module):
         return output
 
     def _get_intermediate_layers_chunked(self, x, n=1):
-        x = self.prepare_tokens_with_masks(x)
         output, i, total_block_len = [], 0, len(self.blocks[-1])
         # If n is an int, take the n last blocks. If it's a list, take them
         blocks_to_take = range(total_block_len - n, total_block_len) if isinstance(n, int) else n
@@ -306,6 +304,16 @@ class DinoVisionTransformer(nn.Module):
         assert len(output) == len(blocks_to_take), f"only {len(output)} / {len(blocks_to_take)} blocks found"
         return output
 
+    def intermediate_token_sequences(self, tokens, n=1, norm=True):
+        """Run the blocks on prepared patch and prefix tokens, including compact sequences."""
+        if self.chunked_blocks:
+            outputs = self._get_intermediate_layers_chunked(tokens, n)
+        else:
+            outputs = self._get_intermediate_layers_not_chunked(tokens, n)
+        if norm:
+            outputs = [self.norm(out) for out in outputs]
+        return outputs
+
     def get_intermediate_layers(
         self,
         x: torch.Tensor,
@@ -314,12 +322,7 @@ class DinoVisionTransformer(nn.Module):
         return_class_token: bool = False,
         norm=True,
     ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor]]]:
-        if self.chunked_blocks:
-            outputs = self._get_intermediate_layers_chunked(x, n)
-        else:
-            outputs = self._get_intermediate_layers_not_chunked(x, n)
-        if norm:
-            outputs = [self.norm(out) for out in outputs]
+        outputs = self.intermediate_token_sequences(self.prepare_tokens_with_masks(x), n, norm)
         class_tokens = [out[:, 0] for out in outputs]
         outputs = [out[:, 1 + self.num_register_tokens :] for out in outputs]
         if reshape:

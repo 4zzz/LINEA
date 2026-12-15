@@ -20,6 +20,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, DistributedSampler
 
+from util.create_model import SUPPLIED_LINE_MODELS
 from util.get_param_dicts import get_optim_params
 from util.slconfig import DictAction, SLConfig
 from util.experiment_tags import (
@@ -528,7 +529,7 @@ def main(args):
     param_dicts = get_optim_params(args.model_parameters, model_without_ddp)
     optimizer = torch.optim.AdamW(param_dicts, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay)
 
-    evaluate_gt_lines = args.eval and args.modelname == 'MoGeGTLineDepth'
+    evaluate_gt_lines = args.eval and args.modelname in SUPPLIED_LINE_MODELS
     if evaluate_gt_lines:
         dataset_val = build_dataset(image_set='val', args=args)
         data_loader_val = build_training_dataloader(dataset_val, args, 'val')

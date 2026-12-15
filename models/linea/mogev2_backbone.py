@@ -69,10 +69,13 @@ def build_mogev2_backbone(args, *, return_encoder_features=False):
                 self.backbone.encoder.eval()
             return self
 
-        def forward(self, images):
-            num_tokens = self.num_tokens
+        def token_budget(self, device):
             if self.training and self.num_tokens_range is not None:
-                num_tokens = sample_shared_int(*self.num_tokens_range, device=images.device)
+                return sample_shared_int(*self.num_tokens_range, device=device)
+            return self.num_tokens
+
+        def forward(self, images):
+            num_tokens = self.token_budget(images.device)
             if return_encoder_features:
                 return self.backbone(images, num_tokens=num_tokens, return_encoder_features=True)
             return self.backbone(images, num_tokens=num_tokens)

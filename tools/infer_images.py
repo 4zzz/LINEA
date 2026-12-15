@@ -30,7 +30,7 @@ from util.inference_cli import (
 from util.inference_output_helpers import (
     build_prediction_file_meta, create_inference_files, prediction_record_path,
 )
-from util.create_model import create_eval_model_from_checkpoint
+from util.create_model import SUPPLIED_LINE_MODELS, create_eval_model_from_checkpoint
 
 
 DEFAULT_OUTPUT_NAME = "predictions.json.gz"
@@ -394,7 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     detect_lines = args.lsd or args.deeplsd is not None
     joint_depth_lines = getattr(model_args, 'modelname', None) == 'JointDepthLines'
-    supplied_line_model = getattr(model_args, 'modelname', None) == 'MoGeGTLineDepth'
+    supplied_line_model = getattr(model_args, 'modelname', None) in SUPPLIED_LINE_MODELS
     if supplied_line_model and not detect_lines:
         raise ImageInferenceError('This depth estimator needs 2D segments. Use --lsd or --deeplsd WEIGHTS.')
     if args.glb_model and not (model_args.linea3d or joint_depth_lines or supplied_line_model):

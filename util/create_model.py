@@ -3,6 +3,9 @@ import copy
 
 import torch
 
+
+SUPPLIED_LINE_MODELS = {'MoGeGTLineDepth', 'SparseDepthDetector'}
+
 class LineaModel(torch.nn.Module):
     def __init__(self, model, postprocessor, raw_outputs: bool):
         super().__init__()
@@ -77,8 +80,8 @@ def load_checkpoint_model(checkpoint_path: Path | str, *, model_args_overrides=N
         setattr(model_args, name, value)
 
     detect_lines = use_lsd or deeplsd_weights is not None
-    if detect_lines and model_args.modelname != 'MoGeGTLineDepth':
-        raise ValueError('LSD line-depth inference requires a MoGeGTLineDepth checkpoint.')
+    if detect_lines and model_args.modelname not in SUPPLIED_LINE_MODELS:
+        raise ValueError('LSD line-depth inference requires a supplied-line depth checkpoint.')
     update_model_args(model_args)
     model_meta['needs_camera_k'] = (
         (model_args.linea3d and model_args.line3d_pred_strategy == "uv_depth")
