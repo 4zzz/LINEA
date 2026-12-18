@@ -1,5 +1,7 @@
 import os
 import argparse
+from bisect import bisect_right
+from dataclasses import replace
 from pathlib import Path
 import warnings
 import json
@@ -9,7 +11,7 @@ from typing import Tuple, List
 import numpy as np
 import numpy.typing as npt
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 from PIL import Image
 import torchvision.transforms.functional as F
 
@@ -186,6 +188,8 @@ def build_args(parser, required=None):
         required_arg['required'] = required
 
     parser.add_argument('--mono3d_dataset_root', type=str, **required_arg)
+    parser.add_argument('--mono3d_extra_train_roots', nargs='+', default=None,
+                        help='Additional datasets whose eligible images are all used for training only.')
     validation_group = parser.add_mutually_exclusive_group()
     validation_group.add_argument(
         '--mono3d_validation_samples',
@@ -1118,6 +1122,74 @@ def build_mono3d_from_conf(conf):
     return Monolines3D(**conf)
 
 
+class _TrainingEntries(ConcatDataset):
+    """Keep the per-root lazy indices and their camera caches available to the crop sampler."""
+
+    def __init__(self, datasets):
+        super().__init__(datasets)
+        sizes = []
+        for entries in self.datasets:
+            if hasattr(entries, 'image_sizes'):
+                sizes.append(entries.image_sizes)
+            else:
+                sizes.append(np.asarray([e['image_size'] for e in entries]).reshape(-1, 2))
+        self.image_sizes = np.concatenate(sizes)
+
+    def load_crop_centers(self):
+        centers = []
+        for entries in self.datasets:
+            cached = entries.load_crop_centers() if hasattr(entries, 'load_crop_centers') else None
+            if cached is None:
+                return None
+            centers.append(cached)
+        return np.concatenate(centers)
+
+    def __getitem__(self, index):
+        return dict(super().__getitem__(index), sample_id=index % len(self))
+
+
+class MixedMonolines3D(ConcatDataset):
+    """One shuffled training pool with global sample IDs and per-root annotation readers."""
+
+    split = 'train'
+
+    def __init__(self, datasets):
+        super().__init__(datasets)
+        self.scenes = [scene for dataset in datasets for scene in dataset.scenes]
+        if len({scene.resolve() for scene in self.scenes}) != len(self.scenes):
+            raise ValueError('Overlapping Monolines3D scenes in training roots')
+        self.used_data = [scene for dataset in datasets for scene in dataset.used_data]
+        self.entries = _TrainingEntries([dataset.entries for dataset in datasets])
+
+    def _locate(self, index):
+        if not -len(self) <= index < len(self):
+            raise IndexError(index)
+        index %= len(self)
+        root = bisect_right(self.cumulative_sizes, index)
+        return self.datasets[root], index - (self.cumulative_sizes[root - 1] if root else 0)
+
+    def get_image_camera_K(self, index):
+        dataset, local_index = self._locate(index)
+        return dataset.get_image_camera_K(local_index)
+
+    def __getitem__(self, request):
+        from .batch_crop import CropSample
+
+        crop = isinstance(request, CropSample)
+        index = request.index if crop else request
+        dataset, local_index = self._locate(index)
+        image, target = dataset[replace(request, index=local_index) if crop else local_index]
+        target['image_id'].fill_(index % len(self))
+        return image, target
+
+
+def extra_train_roots(args):
+    roots = getattr(args, 'mono3d_extra_train_roots', None)
+    if isinstance(roots, (str, os.PathLike)):
+        return [roots]
+    return roots or []
+
+
 def build_mono3d_from_args(image_set, args, experiment_dir=None):
 
     transforms = make_coco_transforms(image_set, args)
@@ -1159,7 +1231,24 @@ def build_mono3d_from_args(image_set, args, experiment_dir=None):
         "transforms": transforms,
         "experiment_dir": experiment_dir,
     }
-    return Monolines3D(**conf)
+    extra_roots = extra_train_roots(args)
+    if image_set != 'train' or not extra_roots:
+        return Monolines3D(**conf)
+
+    conf['experiment_dir'] = None
+    datasets = [Monolines3D(**conf)]
+    # An explicit empty holdout disables the default every-fifth-image split.
+    conf.update(validation_samples=[], validation_samples_file=None, validation_scene_sample_count=None)
+    for root in extra_roots:
+        dataset = Monolines3D(**{**conf, 'root_dir': root})
+        if not len(dataset):
+            raise ValueError(f'No eligible training samples in {root}')
+        datasets.append(dataset)
+    combined = MixedMonolines3D(datasets)
+    if experiment_dir and Path(experiment_dir).is_dir() and int(os.environ.get('RANK', '0')) == 0:
+        save_json(Path(experiment_dir) / 'scene_info_train.json', combined.used_data)
+    print(f'Combined training: {len(combined):,} samples, {len(combined.scenes):,} scenes', flush=True)
+    return combined
 
 
 if __name__ == '__main__':

@@ -38,9 +38,9 @@ def build_training_dataloader(dataset, args, image_set):
     if strategy not in {'default', 'resize_crop'}:
         raise ValueError(f'Unknown batch_collate_strategy: {strategy!r}')
     if training and strategy == 'resize_crop':
-        from .monolines3d import Monolines3D
+        from .monolines3d import MixedMonolines3D, Monolines3D
 
-        if not isinstance(dataset, Monolines3D):
+        if not isinstance(dataset, (Monolines3D, MixedMonolines3D)):
             raise ValueError('resize_crop currently requires a Monolines3D dataset')
         seed = getattr(args, 'seed', 0)
         if getattr(args, 'distributed', False):
@@ -53,6 +53,7 @@ def build_training_dataloader(dataset, args, image_set):
             pixel_range=getattr(args, 'batch_crop_pixel_range', (262144, 409600)),
             aspect_range=getattr(args, 'batch_crop_aspect_range', (0.5, 2.0)),
             max_upscale=getattr(args, 'batch_crop_max_upscale', 1.25),
+            drop_last=getattr(args, 'batch_crop_drop_last', True),
             seed=seed,
         )
         return DataLoader(dataset, batch_sampler=batch_sampler,

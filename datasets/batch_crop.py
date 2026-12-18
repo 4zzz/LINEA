@@ -58,7 +58,7 @@ class ResizeCropBatchSampler(Sampler):
     """
 
     def __init__(self, dataset, sampler, batch_size, sizes=None, max_upscale=1.25, seed=0,
-                 pixel_range=(262144, 409600), aspect_range=(0.5, 2.0)):
+                 pixel_range=(262144, 409600), aspect_range=(0.5, 2.0), drop_last=True):
         if not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError('batch_size_train must be a positive integer')
         if not math.isfinite(max_upscale) or max_upscale <= 0:
@@ -81,6 +81,7 @@ class ResizeCropBatchSampler(Sampler):
                 raise ValueError('batch_crop ranges must allow both dimensions to reach 32 pixels')
         self.dataset, self.sampler = dataset, sampler
         self.batch_size = batch_size
+        self.drop_last = drop_last
         self.sizes = [tuple(size) for size in sizes] if sizes is not None else None
         self.pixel_range, self.aspect_range = pixel_range, aspect_range
         self.resolution_cap = (max(max(size) for size in self.sizes) if self.sizes is not None
@@ -99,7 +100,8 @@ class ResizeCropBatchSampler(Sampler):
                 raise ValueError('Image too small for a 32-pixel crop at batch_crop_max_upscale')
 
     def __len__(self):
-        return len(self.sampler) // self.batch_size
+        full, leftover = divmod(len(self.sampler), self.batch_size)
+        return full + int(bool(leftover) and not self.drop_last)
 
     def set_epoch(self, epoch):
         self.epoch = epoch
@@ -160,7 +162,8 @@ class ResizeCropBatchSampler(Sampler):
                 bucket.clear()
         remaining = [index for bucket in buckets.values() for index in bucket]
         rng.shuffle(remaining)
-        for start in range(0, len(remaining) - self.batch_size + 1, self.batch_size):
+        stop = len(remaining) - self.batch_size + 1 if self.drop_last else len(remaining)
+        for start in range(0, stop, self.batch_size):
             yield self._batch(remaining[start:start + self.batch_size], rng)
 
 

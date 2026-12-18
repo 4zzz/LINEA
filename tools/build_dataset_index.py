@@ -8,6 +8,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datasets import build_dataset
 from datasets.lazy_annotations import cache_crop_centers
+from datasets.monolines3d import extra_train_roots
 from util.slconfig import SLConfig
 
 
@@ -24,12 +25,14 @@ def main():
     if args.workers is not None:
         settings.mono3d_index_workers = args.workers
     started = time.monotonic()
-    dataset = build_dataset('test', settings, write_dataset_info=False)
-    print(f'INDEX_READY: {dataset.annotation_index_path}; eligible samples={len(dataset):,}; '
-          f'elapsed={time.monotonic()-started:.1f}s', flush=True)
-    if args.cache_crop_centers:
-        path = cache_crop_centers(dataset)
-        print(f'CROP_CENTERS_READY: {path}; elapsed={time.monotonic()-started:.1f}s', flush=True)
+    for root in [settings.mono3d_dataset_root, *extra_train_roots(settings)]:
+        settings.mono3d_dataset_root = root
+        dataset = build_dataset('test', settings, write_dataset_info=False)
+        print(f'INDEX_READY: {dataset.annotation_index_path}; eligible samples={len(dataset):,}; '
+              f'elapsed={time.monotonic()-started:.1f}s', flush=True)
+        if args.cache_crop_centers:
+            path = cache_crop_centers(dataset)
+            print(f'CROP_CENTERS_READY: {path}; elapsed={time.monotonic()-started:.1f}s', flush=True)
 
 
 if __name__ == '__main__':
