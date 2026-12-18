@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from ..registry import MODULE_BUILD_FUNCS
-from .attention_mechanism import MSDeformAttn, split_deformable_values
+from .attention_mechanism import MSDeformAttn, MSDeformLineAttn, split_deformable_values
 from .linea_head import AttnTransformerDecoderLayer, LINEAPostProcess, MLP
 from .linea_utils import decode_line_depths, line_sine_embedding, unproject_line_endpoints
 
@@ -32,6 +32,27 @@ def _centered_log_depths(raw, valid):
     return (centered / (radius / 30).clamp_min(1)).exp().masked_fill(~valid, 0)
 
 
+class _DepthLineAttention(MSDeformLineAttn):
+    """Use LINEA's sampling ratios with the depth decoder's usual projections."""
+
+    def __init__(self, d_model, n_levels, n_heads, n_points, *, precomputed_values):
+        counts = [n_points] * n_levels if isinstance(n_points, int) else list(n_points)
+        if len(counts) != n_levels or any(type(n) is not int or n < 1 for n in counts):
+            raise ValueError('n_points must specify a positive integer for each feature level')
+        super().__init__(d_model, n_levels, n_heads, counts)
+        self.value_proj = None if precomputed_values else nn.Linear(d_model, d_model)
+        self.output_proj = nn.Linear(d_model, d_model)
+        for projection in (self.value_proj, self.output_proj):
+            if projection is not None:
+                nn.init.xavier_uniform_(projection.weight)
+                nn.init.zeros_(projection.bias)
+
+    def forward(self, query, reference_points, value, value_spatial_shapes):
+        if self.value_proj is not None:
+            value = split_deformable_values(self.value_proj(value), value_spatial_shapes, self.n_heads)
+        return self.output_proj(super().forward(query, reference_points, value, value_spatial_shapes))
+
+
 class DepthHead(nn.Module):
     """Estimate depth for supplied 2D segments on a multi-scale image feature pyramid."""
 
@@ -39,7 +60,7 @@ class DepthHead(nn.Module):
                  dropout=0.0, activation="relu", dec_n_points=4, eval_idx=-1,
                  num_feature_levels=3, line_depth_parameterization='endpoints',
                  value_projection='per_layer', query_init='coordinates', aux_loss=False,
-                 iterative_refinement=False):
+                 iterative_refinement=False, cross_attention='deformable'):
         super().__init__()
         if d_model % 4:
             raise ValueError('Endpoint sine encoding requires d_model divisible by 4')
@@ -53,7 +74,11 @@ class DepthHead(nn.Module):
             raise ValueError(f'Unknown depth_head_query_init: {query_init!r}')
         if value_projection not in ('per_layer', 'shared', 'identity'):
             raise ValueError(f'Unknown depth_head_value_projection: {value_projection!r}')
+        if cross_attention not in ('deformable', 'linear'):
+            raise ValueError(f'Unknown depth_head_cross_attention: {cross_attention!r}')
 
+        self.cross_attention = cross_attention
+        attention_cls = _DepthLineAttention if cross_attention == 'linear' else MSDeformAttn
         self.num_feature_levels = num_feature_levels
         self.eval_idx = eval_idx % num_decoder_layers
         self.aux_loss = aux_loss
@@ -70,8 +95,8 @@ class DepthHead(nn.Module):
         self.position_embed = MLP(2 * d_model, d_model, d_model, 2)
         self.layers = nn.ModuleList([
             AttnTransformerDecoderLayer(
-                MSDeformAttn(d_model, num_feature_levels, nhead, dec_n_points,
-                             precomputed_values=value_projection != 'per_layer'),
+                attention_cls(d_model, num_feature_levels, nhead, dec_n_points,
+                              precomputed_values=value_projection != 'per_layer'),
                 d_model=d_model, d_ffn=dim_feedforward, dropout=dropout,
                 activation=activation, n_heads=nhead,
             )
@@ -147,7 +172,10 @@ class DepthHead(nn.Module):
             queries = queries + self.appearance_embed(appearance.to(queries.dtype))
         queries = queries.transpose(0, 1)
         positions = self.position_embed(line_sine_embedding(lines, channels).to(lines.dtype)).transpose(0, 1)
-        references = midpoints.transpose(0, 1).unsqueeze(2)  # [Q, B, 1, 2], shared across levels
+        # LINEA learns scalar offsets along the supplied line. Deformable attention
+        # learns free 2D offsets from its midpoint. Both share references across levels.
+        references = lines if self.cross_attention == 'linear' else midpoints
+        references = references.transpose(0, 1).unsqueeze(2)  # [Q, B, 1, 4 or 2]
         lines = lines[:, :num_queries]
         aux_outputs = []
         return_aux = self.training and self.aux_loss
@@ -199,6 +227,7 @@ def build_head(args):
         eval_idx=getattr(args, 'eval_idx', -1),
         line_depth_parameterization=getattr(args, 'line_depth_parameterization', 'endpoints'),
         value_projection=getattr(args, 'depth_head_value_projection', 'per_layer'),
+        cross_attention=getattr(args, 'depth_head_cross_attention', 'deformable'),
         query_init=getattr(args, 'depth_head_query_init', 'coordinates'),
         aux_loss=getattr(args, 'aux_loss', False),
         iterative_refinement=getattr(args, 'depth_head_iterative_refinement', False),
